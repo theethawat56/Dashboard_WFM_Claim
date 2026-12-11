@@ -18,7 +18,7 @@ type Pending = {
   submittedAt: string | null;
 };
 
-type LinkRow = { id: string; name: string; url: string };
+type LinkRow = { id: string; name: string; url: string; model?: string | null };
 
 const COMP_LABEL: Record<string, string> = {
   cost_refund: "ต้นทุนสินค้า (คืนเงิน)",
@@ -95,6 +95,7 @@ export function FactoryPortalDecisionsCard() {
           {links.map((link) => (
             <div key={link.id} className="rounded-md border border-slate-200 px-3 py-2">
               <p className="text-sm font-medium text-slate-800">{link.name}</p>
+              {link.model ? <p className="text-sm text-slate-700">{link.model}</p> : null}
               <a className="mt-1 block break-all text-xs text-blue-700" href={link.url} target="_blank" rel="noreferrer">
                 {link.url}
               </a>

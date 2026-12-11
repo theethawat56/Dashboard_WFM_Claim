@@ -1,6 +1,8 @@
 import { randomBytes } from "crypto";
 import { getDb } from "../db";
 import { bangkokDate } from "../bangkokDate";
+import { resolveFactorySkus, skuInSql } from "../factoryClaimSkus";
+import { SQL_NOT_VOIDED } from "../taskStatus";
 import { sqlDaysToRepairExpr, sqlInWarranty } from "../warrantyBuffer";
 import { ensureClaimCompTables, insertBatch } from "./claimCompensations";
 import type { CompType } from "@/types/dashboard";
@@ -123,6 +125,8 @@ export type FactoryPortalLink = {
   id: string;
   name: string;
   url: string;
+  /** Model with the most in-warranty claims this year, so the link is easy to recognize. */
+  model: string | null;
 };
 
 let ready = false;
@@ -146,6 +150,106 @@ function portalBase(): string {
   return (process.env.FACTORY_PORTAL_PUBLIC_URL ?? "http://localhost:3001").replace(/\/$/, "");
 }
 
+/** One recognizable model per factory: most claim jobs opened this year. */
+async function referenceModelByFactory(): Promise<Map<string, string>> {
+  const db = getDb();
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS sku_factory_map (
+      sku TEXT PRIMARY KEY,
+      status TEXT NOT NULL,
+      factory_id TEXT,
+      reason TEXT,
+      updated_at TEXT
+    )
+  `);
+  const assigned = new Map<string, { status: string; factoryId: string | null }>();
+  const mapRows = await db.execute(`SELECT sku, status, factory_id FROM sku_factory_map`);
+  for (const raw of mapRows.rows) {
+    const row = raw as Record<string, unknown>;
+    const status = String(row.status ?? "");
+    if (status !== "confirmed" && status !== "excluded") continue;
+    assigned.set(String(row.sku), {
+      status,
+      factoryId: row.factory_id != null ? String(row.factory_id) : null,
+    });
+  }
+
+  const nameRows = await db.execute(`
+    SELECT TRIM(l.sku) AS sku, TRIM(l.product_name) AS product_name, SUM(COALESCE(l.quantity, 0)) AS qty
+    FROM purchase_order_lines l
+    WHERE l.sku IS NOT NULL AND TRIM(l.sku) != ''
+      AND l.product_name IS NOT NULL AND TRIM(l.product_name) != ''
+    GROUP BY TRIM(l.sku), TRIM(l.product_name)
+  `);
+  const poName = new Map<string, { name: string; qty: number }>();
+  for (const raw of nameRows.rows) {
+    const row = raw as Record<string, unknown>;
+    const sku = String(row.sku ?? "").trim();
+    const name = String(row.product_name ?? "").trim();
+    const qty = Number(row.qty ?? 0);
+    if (!sku || !name) continue;
+    const current = poName.get(sku);
+    if (!current || qty > current.qty) poName.set(sku, { name, qty });
+  }
+
+  const today = bangkokDate();
+  const opened = `date(datetime(t.timestamp / 1000, 'unixepoch', '+7 hours'))`;
+  const skuFilter = skuInSql("td.sku", resolveFactorySkus(null));
+  const claims = await db.execute({
+    sql: `
+      SELECT TRIM(td.sku) AS sku,
+             TRIM(COALESCE(td.product_model, '')) AS model,
+             COALESCE(m.supplier_name, '') AS supplier_name,
+             COUNT(*) AS n
+      FROM tasks t
+      JOIN task_details td ON td.task_id = t.id
+      LEFT JOIN po_case_matches m ON m.task_id = t.id
+      WHERE ${SQL_NOT_VOIDED}
+        AND ${sqlInWarranty()}
+        AND t.task_type = 'claim'
+        AND ${skuFilter.sql}
+        AND ${opened} >= ?
+        AND ${opened} <= ?
+      GROUP BY TRIM(td.sku), TRIM(COALESCE(td.product_model, '')), COALESCE(m.supplier_name, '')
+    `,
+    args: [...skuFilter.args, `${today.slice(0, 4)}-01-01`, today],
+  });
+
+  const counts = new Map<string, Map<string, number>>();
+  for (const raw of claims.rows) {
+    const row = raw as Record<string, unknown>;
+    const sku = String(row.sku ?? "").trim();
+    const model = String(row.model ?? "").trim();
+    const supplier = String(row.supplier_name ?? "");
+    const n = Number(row.n ?? 0);
+    if (!sku || n <= 0) continue;
+    const choice = assigned.get(sku);
+    if (choice?.status === "excluded") continue;
+    const factoryId =
+      choice?.status === "confirmed" && choice.factoryId ? choice.factoryId : matchFactoryId(supplier);
+    if (!factoryId) continue;
+    const label = model || poName.get(sku)?.name || "";
+    if (!label) continue;
+    const bucket = counts.get(factoryId) ?? new Map<string, number>();
+    bucket.set(label, (bucket.get(label) ?? 0) + n);
+    counts.set(factoryId, bucket);
+  }
+
+  const top = new Map<string, string>();
+  for (const [factoryId, bucket] of counts) {
+    let best = "";
+    let bestN = -1;
+    for (const [label, count] of bucket) {
+      if (count > bestN || (count === bestN && label.localeCompare(best, "th") < 0)) {
+        best = label;
+        bestN = count;
+      }
+    }
+    if (best) top.set(factoryId, best);
+  }
+  return top;
+}
+
 export async function listFactoryPortalHome(): Promise<{
   pending: FactoryPortalPending[];
   links: FactoryPortalLink[];
@@ -160,6 +264,7 @@ export async function listFactoryPortalHome(): Promise<{
     WHERE d.status IN ('proposed', 'rejected')
     ORDER BY d.submitted_at DESC
   `);
+  const models = await referenceModelByFactory();
   return {
     pending: (pendingResult.rows as Record<string, unknown>[]).map((row) => ({
       taskId: String(row.task_id ?? ""),
@@ -178,6 +283,7 @@ export async function listFactoryPortalHome(): Promise<{
       id: factory.id,
       name: SHORT_NAME[factory.id] ?? factory.name,
       url: `${portalBase()}/f/${factory.token}`,
+      model: models.get(factory.id) ?? null,
     })),
   };
 }
