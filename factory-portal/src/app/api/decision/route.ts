@@ -33,9 +33,10 @@ export async function POST(request: NextRequest) {
       }
       if (body.compType === "replacement") {
         const open = (await listOpenCases()).find((row) => row.id === body.taskId && row.factoryId === factory.id);
-        amount = open ? await replacementPoCost(open.sku) : null;
-        if (amount == null) {
-          return NextResponse.json({ error: "No PO cost is available for this replacement unit." }, { status: 400 });
+        const poCost = open ? await replacementPoCost(open.sku) : null;
+        amount = poCost != null && poCost > 0 ? poCost : Number(body.amount);
+        if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000_000) {
+          return NextResponse.json({ error: "Enter the replacement unit cost in THB." }, { status: 400 });
         }
       } else {
         amount = Number(body.amount);

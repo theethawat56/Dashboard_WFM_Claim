@@ -368,14 +368,18 @@ export function CaseBoard({
                         <label className="block text-sm">
                           Amount (THB)
                           <input
-                            className="mt-1 w-full rounded-md border border-slate-300 px-2 py-2 disabled:bg-slate-100"
+                            className="mt-1 w-full rounded-md border border-slate-300 px-2 py-2 read-only:bg-slate-100"
                             inputMode="decimal"
                             value={amount}
-                            readOnly={compType === "replacement"}
+                            readOnly={compType === "replacement" && row.replacementCost != null}
                             onChange={(event) => setAmount(event.target.value)}
                           />
                           {compType === "replacement" && (
-                            <span className="mt-1 block text-xs text-slate-500">Filled from the latest PO unit cost.</span>
+                            <span className="mt-1 block text-xs text-slate-500">
+                              {row.replacementCost != null
+                                ? "Filled from the latest PO unit cost."
+                                : "No purchase-order cost on file. Enter the replacement unit cost."}
+                            </span>
                           )}
                           {compType === "spare_parts" && (
                             <span className="mt-1 block text-xs text-slate-500">Enter the spare-part price quoted by the factory.</span>
