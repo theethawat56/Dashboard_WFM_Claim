@@ -59,6 +59,12 @@ export default function StartPage() {
           >
             ดูคุณภาพล็อต PO (Claim Rate)
           </Link>
+          <Link
+            href="/factory-recovery"
+            className="inline-flex h-11 items-center rounded-md border border-emerald-300 bg-emerald-50 px-5 text-sm font-medium text-emerald-800 transition hover:bg-emerald-100"
+          >
+            สรุปยอดขอเคลมโรงงาน &amp; ที่ได้คืน
+          </Link>
         </div>
 
         <Card className="mt-8">

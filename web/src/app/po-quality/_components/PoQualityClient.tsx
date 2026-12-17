@@ -727,6 +727,12 @@ export function PoQualityClient() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <Link
+              href="/factory-recovery"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-100"
+            >
+              ยอดเคลมโรงงาน
+            </Link>
             {/* View Mode Segmented Control */}
             <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-medium">
               <button

@@ -632,6 +632,12 @@ export default function DashboardPage() {
               >
                 คุณภาพล็อต PO
               </Link>
+              <Link
+                href="/factory-recovery"
+                className="inline-flex h-8 items-center rounded-md border border-emerald-200 bg-emerald-50 px-3 text-xs font-medium text-emerald-700 transition hover:bg-emerald-100 whitespace-nowrap"
+              >
+                ยอดเคลมโรงงาน
+              </Link>
               <Button
                 size="sm"
                 variant="outline"
