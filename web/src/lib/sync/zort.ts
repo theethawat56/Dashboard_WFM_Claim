@@ -4,12 +4,12 @@ import { SQL_NOT_VOIDED } from "../taskStatus";
 import { isFocText, isForeignFactory } from "./foreignSupplier";
 import {
   attachClaimRates,
+  canonicalSku,
   matchCase,
   toDateOnly,
   type CaseInput,
   type PoCandidate,
 } from "./poMatch";
-import { shiftWarrantyStartDate } from "../warrantyBuffer";
 
 const ZORT_URL =
   "https://open-api.zortout.com/v4/PurchaseOrder/GetPurchaseOrders";
@@ -54,12 +54,12 @@ interface ZortPo {
   list?: ZortLine[];
 }
 
-function bangkokYearMinusOneJan1(): string {
+function bangkokYearMinusTwoJan1(): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Bangkok",
     year: "numeric",
   }).formatToParts(new Date());
-  const year = Number(parts.find((p) => p.type === "year")?.value ?? new Date().getFullYear()) - 1;
+  const year = Number(parts.find((p) => p.type === "year")?.value ?? new Date().getFullYear()) - 2;
   return `${year}-01-01`;
 }
 
@@ -117,7 +117,7 @@ async function fetchAllPos(createdAfter: string): Promise<ZortPo[]> {
 
 export async function syncPurchaseOrders(): Promise<ZortSyncResult> {
   await ensureNewColumns();
-  const createdAfter = bangkokYearMinusOneJan1();
+  const createdAfter = bangkokYearMinusTwoJan1();
   const raw = await fetchAllPos(createdAfter);
   const syncedAt = new Date().toISOString();
 
@@ -252,17 +252,26 @@ export async function recomputePoMatches(): Promise<{ matched: number; gray: num
 
   const poRes = await db.execute(`
     SELECT p.id, p.po_number, p.reference, p.po_date, p.status, p.payment_status,
-           p.supplier_name, p.is_foc, l.sku, l.quantity, l.unit_cost
+           p.supplier_name, p.is_foc, TRIM(l.sku) AS sku,
+           SUM(l.quantity) AS quantity,
+           CASE
+             WHEN SUM(l.quantity) > 0
+             THEN SUM(l.quantity * COALESCE(l.unit_cost, 0)) * 1.0 / SUM(l.quantity)
+             ELSE MAX(l.unit_cost)
+           END AS unit_cost
     FROM purchase_orders p
     JOIN purchase_order_lines l ON l.po_id = p.id
     WHERE p.is_foreign = 1 AND p.is_foc = 0
+      AND p.status != 'Voided'
       AND l.sku IS NOT NULL AND TRIM(l.sku) != ''
       AND p.po_date IS NOT NULL AND TRIM(p.po_date) != ''
+    GROUP BY p.id, TRIM(l.sku)
   `);
 
   const bySku = new Map<string, PoCandidate[]>();
   for (const row of poRes.rows as Record<string, unknown>[]) {
     const sku = String(row.sku ?? "").trim();
+    const key = canonicalSku(sku);
     const cand: PoCandidate = {
       poId: Number(row.id),
       poNumber: String(row.po_number ?? ""),
@@ -275,13 +284,17 @@ export async function recomputePoMatches(): Promise<{ matched: number; gray: num
       quantity: Number(row.quantity ?? 0),
       unitCost: Number(row.unit_cost ?? 0),
     };
-    const arr = bySku.get(sku) ?? [];
+    const arr = bySku.get(key) ?? [];
     arr.push(cand);
-    bySku.set(sku, arr);
+    bySku.set(key, arr);
   }
 
   const taskRes = await db.execute(`
-    SELECT t.id, t.task_number, t.task_type, td.sku, td.warranty_start_date, td.create_date
+    SELECT t.id, t.task_number, t.task_type, td.sku, td.warranty_start_date,
+           COALESCE(
+             NULLIF(TRIM(td.create_date), ''),
+             date(datetime(t.timestamp / 1000, 'unixepoch', '+7 hours'))
+           ) AS create_date
     FROM tasks t
     JOIN task_details td ON td.task_id = t.id
     WHERE ${SQL_NOT_VOIDED}
@@ -294,13 +307,12 @@ export async function recomputePoMatches(): Promise<{ matched: number; gray: num
       taskNumber: String(row.task_number ?? ""),
       taskType: String(row.task_type ?? ""),
       sku: String(row.sku ?? ""),
-      warrantyStartDate: shiftWarrantyStartDate(
-        row.warranty_start_date != null ? String(row.warranty_start_date) : null
-      ),
+      warrantyStartDate:
+        row.warranty_start_date != null ? String(row.warranty_start_date) : null,
       createDate: row.create_date != null ? String(row.create_date) : null,
     };
     if (!input.taskId) continue;
-    const cands = bySku.get(input.sku.trim()) ?? [];
+    const cands = bySku.get(canonicalSku(input.sku)) ?? [];
     matches.push(matchCase(input, cands));
   }
   attachClaimRates(matches);

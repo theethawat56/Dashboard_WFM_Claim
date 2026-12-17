@@ -109,7 +109,7 @@ export async function getFactoryKpis(
   const lSkuFilter = skuInSql("l.sku", selected);
   const hasDateRange = Boolean(from || to);
 
-  const poWhere = ["p.is_foreign = 1", lSkuFilter.sql];
+  const poWhere = ["p.is_foreign = 1", "p.status != 'Voided'", lSkuFilter.sql];
   const poArgs: (string | number)[] = [...lSkuFilter.args];
   if (dateField === "po") {
     pushDateRange(poWhere, poArgs, poDateExpr("p"), from, to);
@@ -288,6 +288,7 @@ export async function getFactoryPoSkuSummary(
   const poWhere = [
     "p.is_foreign = 1",
     "p.is_foc = 0",
+    "p.status IN ('Success', 'Partial Transfer')",
     "l.sku IS NOT NULL AND TRIM(l.sku) != ''",
     lSku.sql,
   ];

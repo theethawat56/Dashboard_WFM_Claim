@@ -1,9 +1,31 @@
 export const ELIGIBLE_STATUS = "Success";
+export const ELIGIBLE_STATUSES = new Set(["Success", "Partial Transfer"]);
 export const ELIGIBLE_PAYMENTS = new Set([
   "Partial Payment",
   "Paid",
   "Pending",
+  "Excess Payment",
 ]);
+
+/**
+ * Verified same-product SKU aliases where WFM task SKUs differ from Zort PO SKUs
+ * (missing leading zero or refurb/channel prefix). Only verified identical models
+ * belong here — e.g. ATB092049 (DUO Absolute 2) != ATB92049 (Welland Smart Scale).
+ */
+export const SKU_CANONICAL_ALIAS: Record<string, string> = {
+  ATB92116: "ATB092116",
+  CTB092116: "ATB092116",
+  ATB92053: "ATB092053",
+  CTB014011: "ATB014011",
+  CTB092037: "ATB092037",
+  CTB092068: "ATB092068",
+};
+
+export function canonicalSku(sku: string | null | undefined): string {
+  const trimmed = (sku ?? "").trim();
+  if (!trimmed) return "";
+  return SKU_CANONICAL_ALIAS[trimmed.toUpperCase()] ?? trimmed;
+}
 
 export type MatchTier = "green" | "orange" | "yellow" | "gray";
 export type RefDateSource = "warranty_start_date" | "create_date" | "none";
@@ -53,8 +75,12 @@ export interface CaseMatch {
 
 export function toDateOnly(value: string | null | undefined): string | null {
   if (!value) return null;
-  const m = String(value).trim().match(/^(\d{4}-\d{2}-\d{2})/);
-  return m ? m[1] : null;
+  const m = String(value).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return null;
+  let year = Number(m[1]);
+  // Normalize Buddhist Era years (e.g. 2568 -> 2025)
+  if (year >= 2400 && year <= 2700) year -= 543;
+  return `${String(year).padStart(4, "0")}-${m[2]}-${m[3]}`;
 }
 
 export function displayPoNumber(reference: string, poNumber: string): string {
@@ -64,7 +90,7 @@ export function displayPoNumber(reference: string, poNumber: string): string {
 }
 
 export function isEligible(c: PoCandidate): boolean {
-  return c.status === ELIGIBLE_STATUS && ELIGIBLE_PAYMENTS.has(c.paymentStatus);
+  return ELIGIBLE_STATUSES.has(c.status) && ELIGIBLE_PAYMENTS.has(c.paymentStatus);
 }
 
 function pickNearestOnOrBefore(
@@ -81,6 +107,9 @@ function pickNearestOnOrBefore(
     const aEl = isEligible(a) ? 0 : 1;
     const bEl = isEligible(b) ? 0 : 1;
     if (aEl !== bEl) return aEl - bEl;
+    const aFull = a.status === ELIGIBLE_STATUS ? 0 : 1;
+    const bFull = b.status === ELIGIBLE_STATUS ? 0 : 1;
+    if (aFull !== bFull) return aFull - bFull;
     return b.poId - a.poId;
   });
   return before[0];
@@ -94,12 +123,16 @@ function pickEarliest(cands: PoCandidate[]): PoCandidate | null {
     const aVoid = a.status === "Voided" ? 1 : 0;
     const bVoid = b.status === "Voided" ? 1 : 0;
     if (aVoid !== bVoid) return aVoid - bVoid;
+    const aEl = isEligible(a) ? 0 : 1;
+    const bEl = isEligible(b) ? 0 : 1;
+    if (aEl !== bEl) return aEl - bEl;
     return a.poId - b.poId;
   });
   return copy[0];
 }
 
 function applyPo(match: CaseMatch, po: PoCandidate): void {
+  match.sku = po.sku;
   match.poId = po.poId;
   match.poNumberOut = displayPoNumber(po.reference, po.poNumber);
   match.poDate = po.poDate;
@@ -117,12 +150,16 @@ export function matchCase(
   const sku = (input.sku ?? "").trim();
   const warranty = toDateOnly(input.warrantyStartDate);
   const created = toDateOnly(input.createDate);
-  const refDate = warranty ?? created;
-  const refDateSource: RefDateSource = warranty
-    ? "warranty_start_date"
-    : created
-      ? "create_date"
-      : "none";
+  // A unit already opened for claim/repair cannot come from a PO dated after the ticket was opened.
+  const useCreatedCap = Boolean(warranty && created && warranty > created);
+  const refDate = useCreatedCap ? created : (warranty ?? created);
+  const refDateSource: RefDateSource = useCreatedCap
+    ? "create_date"
+    : warranty
+      ? "warranty_start_date"
+      : created
+        ? "create_date"
+        : "none";
 
   const base: CaseMatch = {
     taskId: input.taskId,
@@ -146,32 +183,33 @@ export function matchCase(
     claimRatePct: null,
   };
 
-  if (!sku || candidates.length === 0) return base;
+  const activeCandidates = candidates.filter((c) => c.status !== "Voided");
+  if (!sku || activeCandidates.length === 0) return base;
   if (!refDate) {
     base.matchNote = "ไม่มีวันที่อ้างอิง (warranty_start_date / create_date)";
     return base;
   }
 
-  const eligible = candidates.filter(isEligible);
+  const eligible = activeCandidates.filter(isEligible);
   const tier1 = pickNearestOnOrBefore(eligible, refDate);
   if (tier1) {
     applyPo(base, tier1);
     base.matchTier = "green";
     base.matchNote =
-      "ทียร์ 1: PO ที่ผ่านเงื่อนไข (Status=Success และ Payment=Paid/Partial Payment/Pending) ใกล้สุดในหรือก่อนวันอ้างอิง";
+      "ทียร์ 1: PO ที่ผ่านเงื่อนไข (Status=Success/Partial Transfer และ Payment=Paid/Partial Payment/Pending/Excess Payment) ใกล้สุดในหรือก่อนวันอ้างอิง";
     return base;
   }
 
-  const tier2 = pickNearestOnOrBefore(candidates, refDate);
+  const tier2 = pickNearestOnOrBefore(activeCandidates, refDate);
   if (tier2) {
     applyPo(base, tier2);
     base.matchTier = "orange";
     base.matchNote =
-      "ทียร์ 2: ไม่มี PO ที่ผ่านเงื่อนไขก่อนวันอ้างอิง — ใช้ PO ใกล้สุดก่อนวันอ้างอิงจากทุกสถานะ (ต้องตรวจกับจัดซื้อ) ไม่กระโดดไปข้างหน้า";
+      "ทียร์ 2: ไม่มี PO ที่ผ่านเงื่อนไขก่อนวันอ้างอิง — ใช้ PO ใกล้สุดก่อนวันอ้างอิงจากสถานะอื่น (ไม่รวม Voided) ไม่กระโดดไปข้างหน้า";
     return base;
   }
 
-  const tier3 = pickEarliest(candidates);
+  const tier3 = pickEarliest(eligible.length > 0 ? eligible : activeCandidates);
   if (tier3) {
     applyPo(base, tier3);
     base.matchTier = "yellow";
