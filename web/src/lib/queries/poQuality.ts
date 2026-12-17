@@ -1,0 +1,417 @@
+import { getDb } from "../db";
+import { ensureNewColumns } from "../migrate";
+import { SQL_NOT_VOIDED } from "../taskStatus";
+import { sqlInWarranty } from "../warrantyBuffer";
+import {
+  computeQualityGrade,
+  type PoQualityCaseRow,
+  type PoQualityLine,
+  type PoQualityResponse,
+  type PoQualityRow,
+  type PoSymptomCount,
+  type QualityGrade,
+} from "@/types/poQuality";
+
+export { computeQualityGrade };
+export type {
+  PoQualityCaseRow,
+  PoQualityLine,
+  PoQualityResponse,
+  PoQualityRow,
+  PoSymptomCount,
+  QualityGrade,
+};
+
+function cleanSymptomLabel(raw: string): string {
+  const s = raw.replace(/\s+/g, " ").trim();
+  if (s.length <= 42) return s;
+  return `${s.slice(0, 40).trim()}…`;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function monthsSince(ymd: string | null, todayYmd: string): number | null {
+  if (!ymd || !/^\d{4}-\d{2}-\d{2}/.test(ymd)) return null;
+  const a = new Date(`${ymd.slice(0, 10)}T00:00:00Z`).getTime();
+  const b = new Date(`${todayYmd}T00:00:00Z`).getTime();
+  if (Number.isNaN(a) || Number.isNaN(b)) return null;
+  const days = Math.max(0, Math.floor((b - a) / 86_400_000));
+  return Math.round((days / 30.4375) * 10) / 10;
+}
+
+function bangkokToday(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Bangkok",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+export async function getPoQualityData(opts: {
+  warrantyOnly?: boolean;
+  year?: string;
+} = {}): Promise<PoQualityResponse> {
+  await ensureNewColumns();
+  const db = getDb();
+  const warrantyOnly = opts.warrantyOnly !== false;
+  const year = opts.year && /^\d{4}$/.test(opts.year) ? opts.year : undefined;
+  const today = bangkokToday();
+
+  const poWhere = [
+    "p.is_foreign = 1",
+    "p.is_foc = 0",
+    "p.status IN ('Success', 'Partial Transfer')",
+    "l.sku IS NOT NULL AND TRIM(l.sku) != ''",
+    "UPPER(TRIM(l.sku)) NOT LIKE 'SER%'",
+  ];
+  const poArgs: string[] = [];
+  if (year) {
+    poWhere.push("substr(p.po_date, 1, 4) = ?");
+    poArgs.push(year);
+  }
+
+  const matchWhere = [
+    "m.match_tier != 'gray'",
+    "m.po_id IS NOT NULL",
+    SQL_NOT_VOIDED,
+    "(m.task_type = 'claim' OR m.task_type = 'repair')",
+  ];
+  if (warrantyOnly) {
+    matchWhere.push(sqlInWarranty());
+  }
+
+  const [linesRes, matchesRes, symptomsRes, syncRes] = await Promise.all([
+    db.execute({
+      sql: `
+        SELECT
+          p.id AS po_id,
+          COALESCE(NULLIF(NULLIF(TRIM(p.reference), ''), '-'), p.po_number) AS po_code,
+          p.po_number,
+          COALESCE(p.reference, '') AS reference,
+          substr(p.po_date, 1, 10) AS po_date,
+          COALESCE(p.status, '') AS status,
+          COALESCE(p.payment_status, '') AS payment_status,
+          TRIM(COALESCE(p.supplier_name, '')) AS supplier_name,
+          TRIM(l.sku) AS sku,
+          MAX(TRIM(COALESCE(l.product_name, ''))) AS product_name,
+          SUM(l.quantity) AS quantity,
+          CASE
+            WHEN SUM(l.quantity) > 0
+            THEN SUM(l.quantity * COALESCE(l.unit_cost, 0)) * 1.0 / SUM(l.quantity)
+            ELSE MAX(COALESCE(l.unit_cost, 0))
+          END AS unit_cost
+        FROM purchase_orders p
+        JOIN purchase_order_lines l ON l.po_id = p.id
+        WHERE ${poWhere.join(" AND ")}
+        GROUP BY p.id, TRIM(l.sku)
+        ORDER BY p.po_date DESC, p.id DESC, TRIM(l.sku)
+      `,
+      args: poArgs,
+    }),
+    db.execute(`
+      SELECT
+        m.po_id,
+        TRIM(m.sku) AS sku,
+        SUM(CASE WHEN m.task_type = 'claim' THEN 1 ELSE 0 END) AS claim_count,
+        SUM(CASE WHEN m.task_type = 'repair' THEN 1 ELSE 0 END) AS repair_count,
+        COALESCE(SUM(CASE WHEN m.task_type = 'claim' THEN COALESCE(m.unit_cost, 0) ELSE 0 END), 0) AS damage_claim
+      FROM po_case_matches m
+      JOIN tasks t ON t.id = m.task_id
+      LEFT JOIN task_details td ON td.task_id = m.task_id
+      WHERE ${matchWhere.join(" AND ")}
+      GROUP BY m.po_id, TRIM(m.sku)
+    `),
+    db.execute(`
+      SELECT
+        m.po_id,
+        TRIM(m.sku) AS sku,
+        CASE WHEN NULLIF(TRIM(td.issue_group), '') IS NOT NULL THEN 1 ELSE 0 END AS is_group,
+        COALESCE(
+          NULLIF(TRIM(td.issue_group), ''),
+          NULLIF(TRIM(td.issue_description), '')
+        ) AS symptom,
+        COUNT(*) AS c
+      FROM po_case_matches m
+      JOIN tasks t ON t.id = m.task_id
+      LEFT JOIN task_details td ON td.task_id = m.task_id
+      WHERE ${matchWhere.join(" AND ")}
+        AND m.task_type = 'claim'
+        AND COALESCE(NULLIF(TRIM(td.issue_group), ''), NULLIF(TRIM(td.issue_description), '')) IS NOT NULL
+      GROUP BY m.po_id, TRIM(m.sku), is_group, symptom
+      ORDER BY is_group DESC, c DESC
+    `),
+    db.execute(
+      `SELECT finished_at FROM sync_log WHERE sync_type = 'purchase_orders' ORDER BY id DESC LIMIT 1`
+    ),
+  ]);
+
+  const matchMap = new Map<
+    string,
+    { claim_count: number; repair_count: number; damage_claim: number }
+  >();
+  for (const raw of matchesRes.rows) {
+    const r = raw as Record<string, unknown>;
+    const key = `${Number(r.po_id)}::${String(r.sku ?? "").trim()}`;
+    matchMap.set(key, {
+      claim_count: Number(r.claim_count ?? 0),
+      repair_count: Number(r.repair_count ?? 0),
+      damage_claim: Number(r.damage_claim ?? 0),
+    });
+  }
+
+  const lineSymptomMap = new Map<string, PoSymptomCount[]>();
+  const poSymptomMap = new Map<number, Map<string, { count: number; isGroup: number }>>();
+  for (const raw of symptomsRes.rows) {
+    const r = raw as Record<string, unknown>;
+    const poId = Number(r.po_id);
+    const sku = String(r.sku ?? "").trim();
+    const symptom = cleanSymptomLabel(String(r.symptom ?? ""));
+    const count = Number(r.c ?? 0);
+    const isGroup = Number(r.is_group ?? 0);
+    if (!symptom || count <= 0) continue;
+
+    const lineKey = `${poId}::${sku}`;
+    const arr = lineSymptomMap.get(lineKey) ?? [];
+    if (arr.length < 3) {
+      arr.push({ symptom, count });
+      lineSymptomMap.set(lineKey, arr);
+    }
+
+    let poMap = poSymptomMap.get(poId);
+    if (!poMap) {
+      poMap = new Map<string, { count: number; isGroup: number }>();
+      poSymptomMap.set(poId, poMap);
+    }
+    const prev = poMap.get(symptom);
+    poMap.set(symptom, {
+      count: (prev?.count ?? 0) + count,
+      isGroup: Math.max(prev?.isGroup ?? 0, isGroup),
+    });
+  }
+
+  const grouped = new Map<
+    number,
+    {
+      po_id: number;
+      po_code: string;
+      po_number: string;
+      reference: string;
+      po_date: string | null;
+      status: string;
+      payment_status: string;
+      supplier_name: string;
+      lines: PoQualityLine[];
+    }
+  >();
+
+  for (const raw of linesRes.rows) {
+    const r = raw as Record<string, unknown>;
+    const poId = Number(r.po_id);
+    const sku = String(r.sku ?? "").trim();
+    const qty = Number(r.quantity ?? 0);
+    if (qty <= 0) continue;
+
+    const key = `${poId}::${sku}`;
+    const m = matchMap.get(key) ?? {
+      claim_count: 0,
+      repair_count: 0,
+      damage_claim: 0,
+    };
+    const claimRate = round2((m.claim_count * 100) / qty);
+    const repairRate = round2((m.repair_count * 100) / qty);
+    const issueRate = round2(((m.claim_count + m.repair_count) * 100) / qty);
+
+    const line: PoQualityLine = {
+      sku,
+      product_name: String(r.product_name ?? "").trim() || sku,
+      quantity: qty,
+      unit_cost: round2(Number(r.unit_cost ?? 0)),
+      claim_count: m.claim_count,
+      repair_count: m.repair_count,
+      claim_rate_pct: claimRate,
+      repair_rate_pct: repairRate,
+      issue_rate_pct: issueRate,
+      damage_claim: round2(m.damage_claim),
+      quality_grade: computeQualityGrade(m.claim_count, claimRate),
+      top_symptoms: lineSymptomMap.get(key) ?? [],
+    };
+
+    const existing = grouped.get(poId);
+    if (existing) {
+      existing.lines.push(line);
+    } else {
+      grouped.set(poId, {
+        po_id: poId,
+        po_code: String(r.po_code ?? ""),
+        po_number: String(r.po_number ?? ""),
+        reference: String(r.reference ?? ""),
+        po_date: r.po_date != null ? String(r.po_date).slice(0, 10) : null,
+        status: String(r.status ?? ""),
+        payment_status: String(r.payment_status ?? ""),
+        supplier_name: String(r.supplier_name ?? ""),
+        lines: [line],
+      });
+    }
+  }
+
+  const supplierAgg = new Map<string, { po_count: number; claim_count: number }>();
+  const skuAgg = new Map<
+    string,
+    { product_name: string; po_count: number; claim_count: number }
+  >();
+
+  const pos: PoQualityRow[] = [];
+  for (const g of grouped.values()) {
+    g.lines.sort(
+      (a, b) => b.claim_rate_pct - a.claim_rate_pct || b.claim_count - a.claim_count || b.quantity - a.quantity
+    );
+    const totalQty = g.lines.reduce((s, l) => s + l.quantity, 0);
+    const claimCount = g.lines.reduce((s, l) => s + l.claim_count, 0);
+    const repairCount = g.lines.reduce((s, l) => s + l.repair_count, 0);
+    const damageClaim = round2(g.lines.reduce((s, l) => s + l.damage_claim, 0));
+    const claimRate = totalQty > 0 ? round2((claimCount * 100) / totalQty) : 0;
+    const repairRate = totalQty > 0 ? round2((repairCount * 100) / totalQty) : 0;
+    const issueRate = totalQty > 0 ? round2(((claimCount + repairCount) * 100) / totalQty) : 0;
+
+    const poSymptoms = poSymptomMap.get(g.po_id);
+    const topSymptoms: PoSymptomCount[] = poSymptoms
+      ? [...poSymptoms.entries()]
+          .sort((a, b) => b[1].isGroup - a[1].isGroup || b[1].count - a[1].count)
+          .slice(0, 3)
+          .map(([symptom, meta]) => ({ symptom, count: meta.count }))
+      : [];
+
+    pos.push({
+      po_id: g.po_id,
+      po_code: g.po_code,
+      po_number: g.po_number,
+      reference: g.reference,
+      po_date: g.po_date,
+      months_since_po: monthsSince(g.po_date, today),
+      status: g.status,
+      payment_status: g.payment_status,
+      supplier_name: g.supplier_name,
+      total_quantity: totalQty,
+      claim_count: claimCount,
+      repair_count: repairCount,
+      claim_rate_pct: claimRate,
+      repair_rate_pct: repairRate,
+      issue_rate_pct: issueRate,
+      damage_claim: damageClaim,
+      small_lot: totalQty < 10,
+      quality_grade: computeQualityGrade(claimCount, claimRate),
+      top_symptoms: topSymptoms,
+      lines: g.lines,
+    });
+
+    if (g.supplier_name) {
+      const prev = supplierAgg.get(g.supplier_name) ?? { po_count: 0, claim_count: 0 };
+      prev.po_count += 1;
+      prev.claim_count += claimCount;
+      supplierAgg.set(g.supplier_name, prev);
+    }
+    for (const line of g.lines) {
+      const prev = skuAgg.get(line.sku) ?? {
+        product_name: line.product_name,
+        po_count: 0,
+        claim_count: 0,
+      };
+      prev.po_count += 1;
+      prev.claim_count += line.claim_count;
+      if (prev.product_name === line.sku && line.product_name !== line.sku) {
+        prev.product_name = line.product_name;
+      }
+      skuAgg.set(line.sku, prev);
+    }
+  }
+
+  const suppliers = [...supplierAgg.entries()]
+    .map(([name, stats]) => ({ name, ...stats }))
+    .sort((a, b) => b.claim_count - a.claim_count || b.po_count - a.po_count || a.name.localeCompare(b.name));
+
+  const skus = [...skuAgg.entries()]
+    .map(([sku, stats]) => ({ sku, ...stats }))
+    .sort((a, b) => b.claim_count - a.claim_count || b.po_count - a.po_count || a.sku.localeCompare(b.sku));
+
+  const lastSyncedAt =
+    (syncRes.rows[0] as { finished_at?: string } | undefined)?.finished_at ?? null;
+
+  return {
+    pos,
+    suppliers,
+    skus,
+    last_synced_at: lastSyncedAt,
+    warranty_only: warrantyOnly,
+  };
+}
+
+export async function getPoQualityCases(
+  poId: number,
+  opts: { sku?: string; warrantyOnly?: boolean } = {}
+): Promise<PoQualityCaseRow[]> {
+  await ensureNewColumns();
+  const db = getDb();
+  const warrantyOnly = opts.warrantyOnly !== false;
+  const where = [
+    "m.po_id = ?",
+    "m.match_tier != 'gray'",
+    SQL_NOT_VOIDED,
+    "(m.task_type = 'claim' OR m.task_type = 'repair')",
+  ];
+  const args: (string | number)[] = [poId];
+  if (opts.sku && opts.sku.trim()) {
+    where.push("TRIM(m.sku) = ?");
+    args.push(opts.sku.trim());
+  }
+  if (warrantyOnly) {
+    where.push(sqlInWarranty());
+  }
+
+  const res = await db.execute({
+    sql: `
+      SELECT
+        m.task_id,
+        m.task_number,
+        m.task_type,
+        TRIM(m.sku) AS sku,
+        COALESCE(TRIM(td.product_model), '') AS product_model,
+        COALESCE(TRIM(td.product_serial), '') AS product_serial,
+        date(datetime(t.timestamp / 1000, 'unixepoch', '+7 hours')) AS opened_on,
+        substr(COALESCE(td.warranty_start_date, ''), 1, 10) AS warranty_start_date,
+        COALESCE(TRIM(td.issue_group), '') AS issue_group,
+        COALESCE(TRIM(td.issue_description), '') AS issue_description,
+        m.match_tier,
+        m.unit_cost
+      FROM po_case_matches m
+      JOIN tasks t ON t.id = m.task_id
+      LEFT JOIN task_details td ON td.task_id = m.task_id
+      WHERE ${where.join(" AND ")}
+      ORDER BY
+        CASE WHEN m.task_type = 'claim' THEN 0 ELSE 1 END,
+        t.timestamp DESC
+      LIMIT 300
+    `,
+    args,
+  });
+
+  return (res.rows as Record<string, unknown>[]).map((r) => ({
+    task_id: String(r.task_id ?? ""),
+    task_number: String(r.task_number ?? ""),
+    task_type: String(r.task_type ?? ""),
+    sku: String(r.sku ?? ""),
+    product_model: String(r.product_model ?? ""),
+    product_serial: String(r.product_serial ?? ""),
+    opened_on: r.opened_on != null ? String(r.opened_on) : null,
+    warranty_start_date:
+      r.warranty_start_date && String(r.warranty_start_date).trim()
+        ? String(r.warranty_start_date)
+        : null,
+    issue_group: String(r.issue_group ?? ""),
+    issue_description: String(r.issue_description ?? ""),
+    match_tier: String(r.match_tier ?? ""),
+    unit_cost: r.unit_cost != null ? Number(r.unit_cost) : null,
+  }));
+}

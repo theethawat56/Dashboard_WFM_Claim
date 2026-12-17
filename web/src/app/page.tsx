@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -42,7 +43,7 @@ export default function StartPage() {
           หลังจบวัน ระบบจะพากลับมาหน้านี้ และเก็บบันทึกงานที่กด Claimed ไว้ในฐานข้อมูล
         </p>
 
-        <div className="mt-8">
+        <div className="mt-8 flex flex-wrap items-center gap-3">
           <Button
             size="lg"
             onClick={() => {
@@ -52,6 +53,12 @@ export default function StartPage() {
           >
             เริ่มงานวันนี้
           </Button>
+          <Link
+            href="/po-quality"
+            className="inline-flex h-11 items-center rounded-md border border-slate-300 bg-white px-5 text-sm font-medium text-slate-800 transition hover:bg-slate-100"
+          >
+            ดูคุณภาพล็อต PO (Claim Rate)
+          </Link>
         </div>
 
         <Card className="mt-8">

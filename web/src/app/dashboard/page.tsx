@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback, useRef } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -624,14 +625,22 @@ export default function DashboardPage() {
             </p>
           </div>
           <div className="flex flex-col items-end gap-1">
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => setActiveTab("tasks")}
-              className="whitespace-nowrap"
-            >
-              ค้นหางาน
-            </Button>
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              <Link
+                href="/po-quality"
+                className="inline-flex h-8 items-center rounded-md border border-blue-200 bg-blue-50 px-3 text-xs font-medium text-blue-700 transition hover:bg-blue-100 whitespace-nowrap"
+              >
+                คุณภาพล็อต PO
+              </Link>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setActiveTab("tasks")}
+                className="whitespace-nowrap"
+              >
+                ค้นหางาน
+              </Button>
+            </div>
             <Button
               size="sm"
               variant="outline"
