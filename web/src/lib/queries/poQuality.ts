@@ -24,6 +24,7 @@ export type {
 
 function cleanSymptomLabel(raw: string): string {
   const s = raw.replace(/\s+/g, " ").trim();
+  if (!s || /^[-–—.·,/\\]+$/.test(s)) return "";
   if (s.length <= 42) return s;
   return `${s.slice(0, 40).trim()}…`;
 }
