@@ -20,6 +20,15 @@ export type BoardCase = {
   note: string | null;
   reason: string | null;
   replacementCost: number | null;
+  submittedAt: string | null;
+  updatedAt: string | null;
+  recordedAt: string | null;
+  recordedCompType: string | null;
+  recordedAmount: number | null;
+  recordedNote: string | null;
+  poId: number | null;
+  poNumber: string | null;
+  poDate: string | null;
   files: CaseMediaFile[];
 };
 
@@ -29,7 +38,20 @@ const STATUS_LABEL: Record<CaseStatus, string> = {
   proposed: "Submitted — waiting for our review",
   rejected: "Rejection submitted — waiting for our review",
   confirmed: "Confirmed",
+  recorded: "Recorded",
 };
+
+function when(value: string | null): string {
+  if (!value) return "—";
+  const normalized = value.includes("T") ? value : `${value.replace(" ", "T")}Z`;
+  const date = new Date(normalized);
+  if (Number.isNaN(date.getTime())) return value.slice(0, 16);
+  return date.toLocaleString("en-GB", { timeZone: "Asia/Bangkok", dateStyle: "medium", timeStyle: "short" });
+}
+
+function isHistory(row: BoardCase): boolean {
+  return row.status === "confirmed" || row.status === "recorded" || row.recordedAt != null;
+}
 
 function money(amount: number | null): string {
   if (amount == null) return "—";
@@ -49,6 +71,10 @@ function byNewest(a: BoardCase, b: BoardCase): number {
     return b.openedOn.localeCompare(a.openedOn);
   }
   return b.taskNumber.localeCompare(a.taskNumber);
+}
+
+function historyStamp(row: BoardCase): string {
+  return row.recordedAt || row.updatedAt || row.submittedAt || row.openedOn || "";
 }
 
 function matchesSearch(row: BoardCase, needle: string): boolean {
@@ -89,9 +115,9 @@ export function CaseBoard({
     const visible = needle ? rows.filter((row) => matchesSearch(row, needle)) : rows;
     return {
       visible,
-      open: visible.filter((row) => row.status === "waiting" || row.status === "returned").sort(byNewest),
-      review: visible.filter((row) => row.status === "proposed" || row.status === "rejected").sort(byNewest),
-      confirmed: visible.filter((row) => row.status === "confirmed").sort(byNewest),
+      open: visible.filter((row) => !isHistory(row) && (row.status === "waiting" || row.status === "returned")).sort(byNewest),
+      review: visible.filter((row) => !isHistory(row) && (row.status === "proposed" || row.status === "rejected")).sort(byNewest),
+      history: visible.filter((row) => isHistory(row)).sort((a, b) => historyStamp(b).localeCompare(historyStamp(a)) || byNewest(a, b)),
     };
   }, [rows, query]);
 
@@ -204,12 +230,18 @@ export function CaseBoard({
           <p className="text-sm font-medium text-slate-500">Warranty claim portal</p>
           <h1 className="mt-1 text-2xl font-semibold text-slate-950">{factoryName}</h1>
           <p className="mt-2 max-w-2xl text-sm text-slate-600">
-            These are this year&apos;s cases that are still inside the 365-day warranty, have a serial number and a defect
-            description, and have not been recorded as compensated. Amounts are in Thai baht. Videos and
-            photos from this case are listed on the case.
+            Cases still inside the 365-day warranty are waiting for a decision. Every job already recorded for your
+            company stays below with its approval history. Amounts are in Thai baht. Videos and photos from this case
+            are listed on the case.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <a
+            href={`/f/${token}/pos`}
+            className="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100"
+          >
+            Approved POs
+          </a>
           <a
             href={`/f/${token}/rates`}
             className="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100"
@@ -228,7 +260,7 @@ export function CaseBoard({
       <dl className="mt-6 grid gap-3 sm:grid-cols-3">
         <Stat label="Needs your decision" value={groups.open.length} />
         <Stat label="Waiting for our review" value={groups.review.length} />
-        <Stat label="Confirmed" value={groups.confirmed.length} />
+        <Stat label="Approval history" value={groups.history.length} />
       </dl>
 
       <label className="mt-6 block text-sm text-slate-700">
@@ -264,7 +296,7 @@ export function CaseBoard({
 
       <CaseGroup title="Needs your decision" rows={groups.open} render={(row) => card(row)} />
       <CaseGroup title="Waiting for our review" rows={groups.review} render={(row) => card(row)} />
-      <CaseGroup title="Confirmed" rows={groups.confirmed} render={(row) => card(row)} />
+      <CaseGroup title="Approval history" rows={groups.history} render={(row) => card(row)} />
     </div>
   );
 
@@ -307,6 +339,7 @@ export function CaseBoard({
                 {row.reason ? ` Previous reason: ${row.reason}` : ""}
               </p>
             )}
+            <ApprovalHistory token={token} row={row} />
 
             {(row.status === "waiting" || row.status === "returned") && (
               <div className="mt-4">
@@ -423,6 +456,64 @@ export function CaseBoard({
           </article>
     );
   }
+}
+
+function ApprovalHistory({ token, row }: { token: string; row: BoardCase }) {
+  const events: string[] = [];
+  if (row.submittedAt) {
+    const outcome =
+      row.status === "rejected"
+        ? "Rejected"
+        : row.status === "returned"
+          ? "Sent back"
+          : row.status === "confirmed"
+            ? "Approved and confirmed"
+            : "Approved";
+    const detail =
+      row.status === "rejected"
+        ? row.reason ?? ""
+        : [compLabel(row.compType), money(row.amount), row.note ?? ""].filter((part) => part && part !== "—").join(" · ");
+    events.push(`Submitted ${when(row.submittedAt)} — ${outcome}${detail ? ` — ${detail}` : ""}`);
+  }
+  if (row.updatedAt && row.updatedAt !== row.submittedAt) {
+    events.push(`Updated ${when(row.updatedAt)}`);
+  }
+  if (row.recordedAt) {
+    const detail = [compLabel(row.recordedCompType), money(row.recordedAmount), row.recordedNote ?? ""]
+      .filter((part) => part && part !== "—")
+      .join(" · ");
+    events.push(`Recorded ${when(row.recordedAt)}${detail ? ` — ${detail}` : ""}`);
+  }
+  if (events.length === 0 && !row.poId) return null;
+  return (
+    <div className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700">
+      <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Approval history</p>
+      {events.length > 0 && (
+        <ul className="mt-1 space-y-1">
+          {events.map((event) => (
+            <li key={event}>{event}</li>
+          ))}
+        </ul>
+      )}
+      {row.poId != null && (
+        <p className="mt-1">
+          <a
+            className="font-medium text-blue-700 hover:underline"
+            href={
+              row.status === "proposed" ||
+              row.status === "confirmed" ||
+              row.status === "recorded"
+                ? `/f/${token}/pos#po-${row.poId}`
+                : `/f/${token}/rates#po-${row.poId}`
+            }
+          >
+            Purchase order {row.poNumber || row.poId}
+          </a>
+          {row.poDate ? <span className="text-slate-500"> · {row.poDate}</span> : null}
+        </p>
+      )}
+    </div>
+  );
 }
 
 function Stat({ label, value }: { label: string; value: number }) {

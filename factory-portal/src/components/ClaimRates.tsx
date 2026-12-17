@@ -50,7 +50,11 @@ export function ClaimRates({
       ) : (
         <div className="mt-4 space-y-4">
           {rates.pos.map((po) => (
-            <article key={po.poId} className="overflow-hidden rounded-lg border border-slate-200 bg-white">
+            <article
+              key={po.poId}
+              id={`po-${po.poId}`}
+              className="scroll-mt-6 overflow-hidden rounded-lg border border-slate-200 bg-white target:ring-2 target:ring-slate-900"
+            >
               <header className="flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3">
                 <div>
                   <h3 className="font-mono text-sm font-semibold text-slate-950">{po.poNumber || "Purchase order"}</h3>

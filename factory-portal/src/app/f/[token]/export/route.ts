@@ -13,6 +13,7 @@ const STATUS_LABEL = {
   proposed: "Waiting for review",
   rejected: "Rejection waiting for review",
   confirmed: "Confirmed",
+  recorded: "Recorded",
 } as const;
 
 export async function GET(_request: NextRequest, { params }: { params: Promise<{ token: string }> }) {
@@ -35,6 +36,14 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
     "Amount (THB)": row.amount,
     Note: row.note ?? "",
     "Rejection reason": row.reason ?? "",
+    Submitted: row.submittedAt ?? "",
+    Updated: row.updatedAt ?? "",
+    "Recorded at": row.recordedAt ?? "",
+    "Recorded compensation": COMP_TYPES.find((item) => item.value === row.recordedCompType)?.label ?? "",
+    "Recorded amount (THB)": row.recordedAmount,
+    "Recorded note": row.recordedNote ?? "",
+    "PO number": row.poNumber ?? "",
+    "PO date": row.poDate ?? "",
   }));
 
   const book = XLSX.utils.book_new();

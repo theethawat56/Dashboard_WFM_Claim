@@ -40,6 +40,15 @@ export default async function FactoryPage({ params }: { params: Promise<{ token:
         note: row.note,
         reason: row.reason,
         replacementCost: row.replacementCost,
+        submittedAt: row.submittedAt,
+        updatedAt: row.updatedAt,
+        recordedAt: row.recordedAt,
+        recordedCompType: row.recordedCompType,
+        recordedAmount: row.recordedAmount,
+        recordedNote: row.recordedNote,
+        poId: row.poId,
+        poNumber: row.poNumber,
+        poDate: row.poDate,
         files: (media.get(row.taskNumber) ?? []).map(({ kind, label }) => ({ kind, label })),
       }))}
       mediaUnavailable={mediaUnavailable}

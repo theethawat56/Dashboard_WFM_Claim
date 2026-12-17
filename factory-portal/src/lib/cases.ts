@@ -1,7 +1,21 @@
 import { getDb } from "./db";
 import { thisYearRange } from "./bangkok";
 import { type CaseStatus, type CompType } from "./compensation";
-import { ensurePortal, listFactories, matchFactoryId, type FactoryRecord } from "./factories";
+import { ensurePortal, listFactories, resolveFactoryId, type FactoryRecord } from "./factories";
+
+const SKU_CANONICAL_ALIAS: Record<string, string> = {
+  ATB92116: "ATB092116",
+  CTB092116: "ATB092116",
+  ATB92053: "ATB092053",
+  CTB014011: "ATB014011",
+  CTB092037: "ATB092037",
+  CTB092068: "ATB092068",
+};
+
+function canonicalSku(sku: string): string {
+  const trimmed = sku.trim();
+  return SKU_CANONICAL_ALIAS[trimmed.toUpperCase()] ?? trimmed;
+}
 
 export type { CaseStatus, CompType };
 
@@ -21,17 +35,42 @@ export type PortalCase = {
   note: string | null;
   reason: string | null;
   replacementCost: number | null;
+  submittedAt: string | null;
+  updatedAt: string | null;
+  recordedAt: string | null;
+  recordedCompType: string | null;
+  recordedAmount: number | null;
+  recordedNote: string | null;
+  poId: number | null;
+  poNumber: string | null;
+  poDate: string | null;
 };
 
 const WARRANTY_DAYS = 365;
 
 type DecisionRow = {
+  factoryId: string;
   decision: string;
   compType: string | null;
   amount: number | null;
   note: string | null;
   reason: string | null;
   status: string;
+  submittedAt: string | null;
+  updatedAt: string | null;
+};
+
+type RecordedInfo = {
+  compType: string | null;
+  amount: number | null;
+  note: string | null;
+  recordedAt: string | null;
+};
+
+type PoInfo = {
+  poId: number;
+  poNumber: string;
+  poDate: string | null;
 };
 
 function daysExpr(): string {
@@ -96,35 +135,33 @@ function assignFactory(
   factories: FactoryRecord[]
 ): string | null {
   const sku = row.sku != null ? String(row.sku).trim() : "";
-  const choice = skuChoices.get(sku);
+  const choice = skuChoices.get(sku) ?? skuChoices.get(canonicalSku(sku));
   if (choice?.status === "excluded") return null;
   if (choice?.status === "confirmed" && choice.factoryId) return choice.factoryId;
   const supplier = row.supplier_name != null ? String(row.supplier_name) : "";
-  const known = matchFactoryId(supplier);
-  if (known) return known;
-  const upper = supplier.trim().toUpperCase();
-  if (!upper) return null;
-  const hit = factories.find(
-    (factory) => factory.name.trim().toUpperCase() === upper || factory.match.trim().toUpperCase() === upper
-  );
-  return hit?.id ?? null;
+  return resolveFactoryId(supplier, factories);
 }
 
 async function latestPoCosts(): Promise<Map<string, number>> {
   const result = await getDb().execute(`
     SELECT sku, unit_cost FROM (
-      SELECT l.sku AS sku, l.unit_cost AS unit_cost,
-             ROW_NUMBER() OVER (PARTITION BY l.sku ORDER BY p.po_date DESC, p.id DESC) AS rn
+      SELECT TRIM(l.sku) AS sku, l.unit_cost AS unit_cost,
+             ROW_NUMBER() OVER (PARTITION BY TRIM(l.sku) ORDER BY p.po_date DESC, p.id DESC) AS rn
       FROM purchase_order_lines l
       JOIN purchase_orders p ON p.id = l.po_id
-      WHERE l.unit_cost IS NOT NULL AND l.unit_cost > 0 AND l.sku IS NOT NULL
+      WHERE l.unit_cost IS NOT NULL AND l.unit_cost > 0 AND l.sku IS NOT NULL AND TRIM(l.sku) != ''
+        AND p.status != 'Voided'
     )
     WHERE rn = 1
   `);
   const costs = new Map<string, number>();
   for (const raw of result.rows) {
     const row = raw as Record<string, unknown>;
-    costs.set(String(row.sku ?? "").trim(), Number(row.unit_cost ?? 0));
+    const sku = String(row.sku ?? "").trim();
+    const cost = Number(row.unit_cost ?? 0);
+    costs.set(sku, cost);
+    const canon = canonicalSku(sku);
+    if (!costs.has(canon)) costs.set(canon, cost);
   }
   return costs;
 }
@@ -135,12 +172,15 @@ function mapTask(
   skuChoices: Map<string, SkuChoice>,
   factories: FactoryRecord[],
   costs: Map<string, number>,
+  recorded: RecordedInfo | undefined,
+  po: PoInfo | undefined,
   forcedFactoryId?: string
 ): PortalCase | null {
   const factoryId = forcedFactoryId ?? assignFactory(row, skuChoices, factories);
   if (!factoryId) return null;
   const days = row.days_from_register != null ? Number(row.days_from_register) : null;
   const sku = row.sku != null ? String(row.sku).trim() : "";
+  const recordedOnly = !decision && recorded;
   return {
     id: String(row.id ?? ""),
     taskNumber: String(row.task_number ?? ""),
@@ -151,29 +191,108 @@ function mapTask(
     openedOn: row.opened_on != null ? String(row.opened_on) : null,
     daysInWarranty: Number.isFinite(days as number) ? days : null,
     factoryId,
-    status: asStatus(decision),
-    compType: decision?.compType ?? null,
-    amount: decision?.amount ?? null,
-    note: decision?.note ?? null,
+    status: recordedOnly ? "recorded" : asStatus(decision),
+    compType: decision?.compType ?? recorded?.compType ?? null,
+    amount: decision?.amount ?? recorded?.amount ?? null,
+    note: decision?.note ?? (recordedOnly ? recorded?.note ?? null : null),
     reason: decision?.reason ?? null,
-    replacementCost: costs.get(sku) ?? null,
+    replacementCost: costs.get(sku) ?? costs.get(canonicalSku(sku)) ?? null,
+    submittedAt: decision?.submittedAt ?? null,
+    updatedAt: decision?.updatedAt ?? null,
+    recordedAt: recorded?.recordedAt ?? null,
+    recordedCompType: recorded?.compType ?? null,
+    recordedAmount: recorded?.amount ?? null,
+    recordedNote: recorded?.note ?? null,
+    poId: po?.poId ?? null,
+    poNumber: po?.poNumber ?? null,
+    poDate: po?.poDate ?? null,
   };
 }
 
 async function decisionMap(): Promise<Map<string, DecisionRow>> {
   const result = await getDb().execute(
-    `SELECT task_id, decision, comp_type, amount, note, reason, status FROM factory_portal_decisions`
+    `SELECT task_id, factory_id, decision, comp_type, amount, note, reason, status, submitted_at, updated_at
+     FROM factory_portal_decisions`
   );
   const map = new Map<string, DecisionRow>();
   for (const row of result.rows) {
     const record = row as Record<string, unknown>;
     map.set(String(record.task_id), {
+      factoryId: String(record.factory_id ?? ""),
       decision: String(record.decision ?? ""),
       compType: record.comp_type != null ? String(record.comp_type) : null,
       amount: record.amount != null ? Number(record.amount) : null,
       note: record.note != null ? String(record.note) : null,
       reason: record.reason != null ? String(record.reason) : null,
       status: String(record.status ?? ""),
+      submittedAt: record.submitted_at != null ? String(record.submitted_at) : null,
+      updatedAt: record.updated_at != null ? String(record.updated_at) : null,
+    });
+  }
+  return map;
+}
+
+async function ensureAmountPerTask(): Promise<void> {
+  const info = await getDb().execute(`PRAGMA table_info(claim_comp_batch_tasks)`);
+  const hasShare = info.rows.some((row) => String((row as Record<string, unknown>).name) === "amount_per_task");
+  if (!hasShare) {
+    await getDb().execute(`ALTER TABLE claim_comp_batch_tasks ADD COLUMN amount_per_task REAL`);
+  }
+}
+
+async function recordedMap(): Promise<Map<string, RecordedInfo>> {
+  await ensureAmountPerTask();
+  const result = await getDb().execute(`
+    SELECT task_id, comp_type, amount, note, created_at FROM (
+      SELECT bt.task_id AS task_id,
+             b.comp_type AS comp_type,
+             bt.amount_per_task AS amount,
+             b.note AS note,
+             b.created_at AS created_at,
+             ROW_NUMBER() OVER (PARTITION BY bt.task_id ORDER BY b.created_at DESC, b.id DESC) AS rn
+      FROM claim_comp_batch_tasks bt
+      JOIN claim_comp_batches b ON b.id = bt.batch_id
+    )
+    WHERE rn = 1
+  `);
+  const map = new Map<string, RecordedInfo>();
+  for (const raw of result.rows) {
+    const row = raw as Record<string, unknown>;
+    map.set(String(row.task_id ?? ""), {
+      compType: row.comp_type != null ? String(row.comp_type) : null,
+      amount: row.amount != null ? Number(row.amount) : null,
+      note: row.note != null ? String(row.note) : null,
+      recordedAt: row.created_at != null ? String(row.created_at) : null,
+    });
+  }
+  return map;
+}
+
+async function poMap(): Promise<Map<string, PoInfo>> {
+  const result = await getDb().execute(`
+    SELECT
+      m.task_id,
+      m.po_id,
+      COALESCE(
+        NULLIF(NULLIF(TRIM(p.reference), ''), '-'),
+        NULLIF(TRIM(m.po_number_out), ''),
+        p.po_number
+      ) AS po_number,
+      substr(COALESCE(p.po_date, m.po_date), 1, 10) AS po_date
+    FROM po_case_matches m
+    LEFT JOIN purchase_orders p ON p.id = m.po_id
+    WHERE m.po_id IS NOT NULL
+      AND m.match_tier != 'gray'
+  `);
+  const map = new Map<string, PoInfo>();
+  for (const raw of result.rows) {
+    const row = raw as Record<string, unknown>;
+    const poId = Number(row.po_id);
+    if (!Number.isFinite(poId)) continue;
+    map.set(String(row.task_id ?? ""), {
+      poId,
+      poNumber: String(row.po_number ?? "").trim() || `PO ${poId}`,
+      poDate: row.po_date != null && String(row.po_date).trim() ? String(row.po_date).slice(0, 10) : null,
     });
   }
   return map;
@@ -218,29 +337,34 @@ async function selectOpenCases(): Promise<PortalCase[]> {
     `,
     args: [year.from, year.to],
   });
-  const [decisions, skuChoices, factories, costs] = await Promise.all([
+  const [decisions, skuChoices, factories, costs, recorded, pos] = await Promise.all([
     decisionMap(),
     loadSkuChoices(),
     listFactories(),
     latestPoCosts(),
+    recordedMap(),
+    poMap(),
   ]);
   const cases: PortalCase[] = [];
   for (const row of result.rows) {
+    const id = String((row as Record<string, unknown>).id);
     const mapped = mapTask(
       row as Record<string, unknown>,
-      decisions.get(String((row as Record<string, unknown>).id)),
+      decisions.get(id),
       skuChoices,
       factories,
-      costs
+      costs,
+      recorded.get(id),
+      pos.get(id)
     );
     if (mapped) cases.push(mapped);
   }
   return cases;
 }
 
-async function selectConfirmed(factoryId: string): Promise<PortalCase[]> {
+/** Every compensated job for this factory, plus confirmed portal decisions that are no longer in the open queue. */
+async function selectHistory(factoryId: string): Promise<PortalCase[]> {
   await ensurePortal();
-  const year = thisYearRange();
   const opened = `date(datetime(t.timestamp / 1000, 'unixepoch', '+7 hours'))`;
   const result = await getDb().execute({
     sql: `
@@ -253,60 +377,56 @@ async function selectConfirmed(factoryId: string): Promise<PortalCase[]> {
         m.supplier_name,
         ${symptomExpr()} AS symptom,
         ${opened} AS opened_on,
-        ${daysExpr()} AS days_from_register,
-        d.decision,
-        d.comp_type,
-        d.amount,
-        d.note,
-        d.reason,
-        d.status
-      FROM factory_portal_decisions d
-      JOIN tasks t ON t.id = d.task_id
+        ${daysExpr()} AS days_from_register
+      FROM tasks t
       JOIN task_details td ON td.task_id = t.id
       LEFT JOIN po_case_matches m ON m.task_id = t.id
-      WHERE d.factory_id = ?
-        AND d.status = 'confirmed'
-        AND ${opened} >= ?
-        AND ${opened} <= ?
-      ORDER BY d.updated_at DESC
+      WHERE t.status != 'VOIDED'
+        AND (
+          t.id IN (SELECT task_id FROM claim_comp_batch_tasks)
+          OR t.id IN (
+            SELECT task_id FROM factory_portal_decisions
+            WHERE factory_id = ? AND status = 'confirmed'
+          )
+        )
+      ORDER BY t.task_number ASC
     `,
-    args: [factoryId, year.from, year.to],
+    args: [factoryId],
   });
-  const [skuChoices, factories, costs] = await Promise.all([loadSkuChoices(), listFactories(), latestPoCosts()]);
-  return (result.rows as Record<string, unknown>[]).map((row) => {
-    const decision: DecisionRow = {
-      decision: String(row.decision ?? ""),
-      compType: row.comp_type != null ? String(row.comp_type) : null,
-      amount: row.amount != null ? Number(row.amount) : null,
-      note: row.note != null ? String(row.note) : null,
-      reason: row.reason != null ? String(row.reason) : null,
-      status: "confirmed",
-    };
-    const sku = row.sku != null ? String(row.sku).trim() : "";
-    return (
-      mapTask(row, decision, skuChoices, factories, costs, factoryId) ?? {
-        id: String(row.id ?? ""),
-        taskNumber: String(row.task_number ?? ""),
-        sku,
-        model: row.product_model != null ? String(row.product_model).trim() : "",
-        serial: row.product_serial != null ? String(row.product_serial).trim() : "",
-        symptomOriginal: row.symptom != null ? String(row.symptom).trim() : "",
-        openedOn: row.opened_on != null ? String(row.opened_on) : null,
-        daysInWarranty: row.days_from_register != null ? Number(row.days_from_register) : null,
-        factoryId,
-        status: "confirmed" as const,
-        compType: decision.compType,
-        amount: decision.amount,
-        note: decision.note,
-        reason: decision.reason,
-        replacementCost: costs.get(sku) ?? null,
-      }
+  const [decisions, skuChoices, factories, costs, recorded, pos] = await Promise.all([
+    decisionMap(),
+    loadSkuChoices(),
+    listFactories(),
+    latestPoCosts(),
+    recordedMap(),
+    poMap(),
+  ]);
+  const cases: PortalCase[] = [];
+  for (const raw of result.rows) {
+    const row = raw as Record<string, unknown>;
+    const id = String(row.id ?? "");
+    const decision = decisions.get(id);
+    if (decision && decision.factoryId !== factoryId) continue;
+    const mapped = mapTask(
+      row,
+      decision,
+      skuChoices,
+      factories,
+      costs,
+      recorded.get(id),
+      pos.get(id),
+      decision ? factoryId : undefined
     );
-  });
+    if (!mapped || mapped.factoryId !== factoryId) continue;
+    if (!recorded.has(id) && mapped.status !== "confirmed") continue;
+    cases.push(mapped);
+  }
+  return cases;
 }
 
 export async function replacementPoCost(sku: string): Promise<number | null> {
-  const cost = (await latestPoCosts()).get(sku.trim());
+  const costs = await latestPoCosts();
+  const cost = costs.get(sku.trim()) ?? costs.get(canonicalSku(sku));
   return cost != null && cost > 0 ? cost : null;
 }
 
@@ -316,9 +436,9 @@ export async function listOpenCases(): Promise<PortalCase[]> {
 
 export async function listFactoryCases(factoryId: string): Promise<PortalCase[]> {
   const open = (await selectOpenCases()).filter((row) => row.factoryId === factoryId);
-  const confirmed = await selectConfirmed(factoryId);
+  const history = await selectHistory(factoryId);
   const seen = new Set(open.map((row) => row.id));
-  return [...open, ...confirmed.filter((row) => !seen.has(row.id))];
+  return [...open, ...history.filter((row) => !seen.has(row.id))];
 }
 
 export async function submitDecision(input: {

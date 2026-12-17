@@ -7,7 +7,7 @@ export const COMP_TYPES = [
 
 export type CompType = (typeof COMP_TYPES)[number]["value"];
 
-export type CaseStatus = "waiting" | "proposed" | "rejected" | "returned" | "confirmed";
+export type CaseStatus = "waiting" | "proposed" | "rejected" | "returned" | "confirmed" | "recorded";
 
 export function isCompType(value: string): value is CompType {
   return COMP_TYPES.some((item) => item.value === value);

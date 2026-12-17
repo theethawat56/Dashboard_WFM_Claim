@@ -98,6 +98,30 @@ export function matchFactoryId(supplierName: string | null | undefined): string 
   return null;
 }
 
+export function normalizeSupplierName(value: string | null | undefined): string {
+  return (value ?? "")
+    .toUpperCase()
+    .replace(/[.,]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function resolveFactoryId(
+  supplierName: string | null | undefined,
+  factories: FactoryRecord[]
+): string | null {
+  const known = matchFactoryId(supplierName);
+  if (known) return known;
+  const norm = normalizeSupplierName(supplierName);
+  if (!norm) return null;
+  const hit = factories.find(
+    (factory) =>
+      normalizeSupplierName(factory.name) === norm ||
+      normalizeSupplierName(factory.match) === norm
+  );
+  return hit?.id ?? null;
+}
+
 export async function listFactories(): Promise<FactoryRecord[]> {
   await ensurePortal();
   const result = await getDb().execute(
