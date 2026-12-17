@@ -12,6 +12,26 @@ import {
   type QualityGrade,
 } from "@/types/poQuality";
 
+/** Explicit product-level SKU merges requested for lot-quality grouping. */
+const PO_QUALITY_SKU_MERGE: Record<string, string> = {
+  ATB92116: "ATB092116",
+  CTB092116: "ATB092116",
+};
+
+function mergePoQualitySku(raw: string): string {
+  const trimmed = raw.trim();
+  return PO_QUALITY_SKU_MERGE[trimmed.toUpperCase()] ?? trimmed;
+}
+
+function poQualitySkuGroup(sku: string): string[] {
+  const target = mergePoQualitySku(sku);
+  const out = new Set<string>([sku.trim(), target]);
+  for (const [alias, canon] of Object.entries(PO_QUALITY_SKU_MERGE)) {
+    if (canon.toUpperCase() === target.toUpperCase()) out.add(alias);
+  }
+  return [...out].filter(Boolean);
+}
+
 export { computeQualityGrade };
 export type {
   PoQualityCaseRow,
@@ -155,31 +175,41 @@ export async function getPoQualityData(opts: {
   >();
   for (const raw of matchesRes.rows) {
     const r = raw as Record<string, unknown>;
-    const key = `${Number(r.po_id)}::${String(r.sku ?? "").trim()}`;
-    matchMap.set(key, {
-      claim_count: Number(r.claim_count ?? 0),
-      repair_count: Number(r.repair_count ?? 0),
-      damage_claim: Number(r.damage_claim ?? 0),
-    });
+    const mergedSku = mergePoQualitySku(String(r.sku ?? ""));
+    const key = `${Number(r.po_id)}::${mergedSku}`;
+    const prev = matchMap.get(key) ?? {
+      claim_count: 0,
+      repair_count: 0,
+      damage_claim: 0,
+    };
+    prev.claim_count += Number(r.claim_count ?? 0);
+    prev.repair_count += Number(r.repair_count ?? 0);
+    prev.damage_claim += Number(r.damage_claim ?? 0);
+    matchMap.set(key, prev);
   }
 
-  const lineSymptomMap = new Map<string, PoSymptomCount[]>();
+  const lineSymptomAgg = new Map<string, Map<string, { count: number; isGroup: number }>>();
   const poSymptomMap = new Map<number, Map<string, { count: number; isGroup: number }>>();
   for (const raw of symptomsRes.rows) {
     const r = raw as Record<string, unknown>;
     const poId = Number(r.po_id);
-    const sku = String(r.sku ?? "").trim();
+    const mergedSku = mergePoQualitySku(String(r.sku ?? ""));
     const symptom = cleanSymptomLabel(String(r.symptom ?? ""));
     const count = Number(r.c ?? 0);
     const isGroup = Number(r.is_group ?? 0);
     if (!symptom || count <= 0) continue;
 
-    const lineKey = `${poId}::${sku}`;
-    const arr = lineSymptomMap.get(lineKey) ?? [];
-    if (arr.length < 3) {
-      arr.push({ symptom, count });
-      lineSymptomMap.set(lineKey, arr);
+    const lineKey = `${poId}::${mergedSku}`;
+    let lMap = lineSymptomAgg.get(lineKey);
+    if (!lMap) {
+      lMap = new Map<string, { count: number; isGroup: number }>();
+      lineSymptomAgg.set(lineKey, lMap);
     }
+    const prevL = lMap.get(symptom);
+    lMap.set(symptom, {
+      count: (prevL?.count ?? 0) + count,
+      isGroup: Math.max(prevL?.isGroup ?? 0, isGroup),
+    });
 
     let poMap = poSymptomMap.get(poId);
     if (!poMap) {
@@ -191,6 +221,72 @@ export async function getPoQualityData(opts: {
       count: (prev?.count ?? 0) + count,
       isGroup: Math.max(prev?.isGroup ?? 0, isGroup),
     });
+  }
+
+  const lineSymptomMap = new Map<string, PoSymptomCount[]>();
+  for (const [lineKey, sMap] of lineSymptomAgg.entries()) {
+    lineSymptomMap.set(
+      lineKey,
+      [...sMap.entries()]
+        .sort((a, b) => b[1].isGroup - a[1].isGroup || b[1].count - a[1].count)
+        .slice(0, 3)
+        .map(([symptom, meta]) => ({ symptom, count: meta.count }))
+    );
+  }
+
+  // Merge PO lines by (po_id, mergedSku) so aliases like ATB92116 + ATB092116 unify cleanly
+  const mergedLineMap = new Map<
+    string,
+    {
+      po_id: number;
+      po_code: string;
+      po_number: string;
+      reference: string;
+      po_date: string | null;
+      status: string;
+      payment_status: string;
+      supplier_name: string;
+      sku: string;
+      raw_skus: Set<string>;
+      product_name: string;
+      quantity: number;
+      cost_total: number;
+    }
+  >();
+
+  for (const raw of linesRes.rows) {
+    const r = raw as Record<string, unknown>;
+    const poId = Number(r.po_id);
+    const rawSku = String(r.sku ?? "").trim();
+    const qty = Number(r.quantity ?? 0);
+    if (qty <= 0 || !rawSku) continue;
+    const sku = mergePoQualitySku(rawSku);
+    const key = `${poId}::${sku}`;
+    const prodName = String(r.product_name ?? "").trim() || sku;
+    const unitCost = Number(r.unit_cost ?? 0);
+    const existing = mergedLineMap.get(key);
+    if (existing) {
+      existing.raw_skus.add(rawSku);
+      existing.quantity += qty;
+      existing.cost_total += qty * unitCost;
+      if (rawSku === sku && prodName !== sku) existing.product_name = prodName;
+    } else {
+      mergedLineMap.set(key, {
+        po_id: poId,
+        po_code: String(r.po_code ?? ""),
+        po_number: String(r.po_number ?? ""),
+        reference: String(r.reference ?? ""),
+        po_date: r.po_date != null ? String(r.po_date).slice(0, 10) : null,
+        status: String(r.status ?? ""),
+        payment_status: String(r.payment_status ?? ""),
+        supplier_name: String(r.supplier_name ?? ""),
+        sku,
+        raw_skus: new Set([rawSku]),
+        product_name: prodName,
+        quantity: qty,
+        cost_total: qty * unitCost,
+      });
+    }
   }
 
   const grouped = new Map<
@@ -208,28 +304,24 @@ export async function getPoQualityData(opts: {
     }
   >();
 
-  for (const raw of linesRes.rows) {
-    const r = raw as Record<string, unknown>;
-    const poId = Number(r.po_id);
-    const sku = String(r.sku ?? "").trim();
-    const qty = Number(r.quantity ?? 0);
-    if (qty <= 0) continue;
-
-    const key = `${poId}::${sku}`;
+  for (const item of mergedLineMap.values()) {
+    const key = `${item.po_id}::${item.sku}`;
     const m = matchMap.get(key) ?? {
       claim_count: 0,
       repair_count: 0,
       damage_claim: 0,
     };
-    const claimRate = round2((m.claim_count * 100) / qty);
-    const repairRate = round2((m.repair_count * 100) / qty);
-    const issueRate = round2(((m.claim_count + m.repair_count) * 100) / qty);
+    const claimRate = round2((m.claim_count * 100) / item.quantity);
+    const repairRate = round2((m.repair_count * 100) / item.quantity);
+    const issueRate = round2(((m.claim_count + m.repair_count) * 100) / item.quantity);
+    const mergedAliases = [...item.raw_skus].filter((s) => s !== item.sku);
 
     const line: PoQualityLine = {
-      sku,
-      product_name: String(r.product_name ?? "").trim() || sku,
-      quantity: qty,
-      unit_cost: round2(Number(r.unit_cost ?? 0)),
+      sku: item.sku,
+      ...(mergedAliases.length > 0 ? { merged_skus: mergedAliases } : {}),
+      product_name: item.product_name,
+      quantity: item.quantity,
+      unit_cost: round2(item.quantity > 0 ? item.cost_total / item.quantity : 0),
       claim_count: m.claim_count,
       repair_count: m.repair_count,
       claim_rate_pct: claimRate,
@@ -240,19 +332,19 @@ export async function getPoQualityData(opts: {
       top_symptoms: lineSymptomMap.get(key) ?? [],
     };
 
-    const existing = grouped.get(poId);
+    const existing = grouped.get(item.po_id);
     if (existing) {
       existing.lines.push(line);
     } else {
-      grouped.set(poId, {
-        po_id: poId,
-        po_code: String(r.po_code ?? ""),
-        po_number: String(r.po_number ?? ""),
-        reference: String(r.reference ?? ""),
-        po_date: r.po_date != null ? String(r.po_date).slice(0, 10) : null,
-        status: String(r.status ?? ""),
-        payment_status: String(r.payment_status ?? ""),
-        supplier_name: String(r.supplier_name ?? ""),
+      grouped.set(item.po_id, {
+        po_id: item.po_id,
+        po_code: item.po_code,
+        po_number: item.po_number,
+        reference: item.reference,
+        po_date: item.po_date,
+        status: item.status,
+        payment_status: item.payment_status,
+        supplier_name: item.supplier_name,
         lines: [line],
       });
     }
@@ -364,8 +456,9 @@ export async function getPoQualityCases(
   ];
   const args: (string | number)[] = [poId];
   if (opts.sku && opts.sku.trim()) {
-    where.push("TRIM(m.sku) = ?");
-    args.push(opts.sku.trim());
+    const group = poQualitySkuGroup(opts.sku);
+    where.push(`TRIM(m.sku) IN (${group.map(() => "?").join(",")})`);
+    args.push(...group);
   }
   if (warrantyOnly) {
     where.push(sqlInWarranty());

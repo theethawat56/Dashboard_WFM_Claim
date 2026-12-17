@@ -55,6 +55,7 @@ interface ProductLotItem {
 
 interface ProductQualityGroup {
   sku: string;
+  merged_skus: string[];
   product_name: string;
   suppliers: string[];
   lots: ProductLotItem[]; // sorted newest -> oldest for table
@@ -344,6 +345,7 @@ export function PoQualityClient() {
       string,
       {
         sku: string;
+        merged_skus: Set<string>;
         product_name: string;
         suppliers: Set<string>;
         lots: ProductLotItem[];
@@ -359,6 +361,7 @@ export function PoQualityClient() {
         if (q) {
           const hit =
             line.sku.toLowerCase().includes(q) ||
+            (line.merged_skus ?? []).some((a) => a.toLowerCase().includes(q)) ||
             line.product_name.toLowerCase().includes(q) ||
             po.po_code.toLowerCase().includes(q) ||
             po.po_number.toLowerCase().includes(q) ||
@@ -370,6 +373,7 @@ export function PoQualityClient() {
         if (!entry) {
           entry = {
             sku: line.sku,
+            merged_skus: new Set<string>(),
             product_name: line.product_name,
             suppliers: new Set<string>(),
             lots: [],
@@ -377,6 +381,7 @@ export function PoQualityClient() {
           };
           map.set(line.sku, entry);
         }
+        for (const alias of line.merged_skus ?? []) entry.merged_skus.add(alias);
         if (entry.product_name === line.sku && line.product_name !== line.sku) {
           entry.product_name = line.product_name;
         }
@@ -453,6 +458,7 @@ export function PoQualityClient() {
 
       groups.push({
         sku: entry.sku,
+        merged_skus: [...entry.merged_skus],
         product_name: entry.product_name,
         suppliers: [...entry.suppliers],
         lots: lotsNewest,
@@ -538,6 +544,7 @@ export function PoQualityClient() {
           const hitLine = metrics.lines.some(
             (l) =>
               l.sku.toLowerCase().includes(q) ||
+              (l.merged_skus ?? []).some((a) => a.toLowerCase().includes(q)) ||
               l.product_name.toLowerCase().includes(q)
           );
           if (!hitPo && !hitLine) return false;
@@ -1123,6 +1130,12 @@ export function PoQualityClient() {
                             <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs font-medium text-slate-700">
                               {product.sku}
                             </span>
+
+                            {product.merged_skus.length > 0 && (
+                              <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-indigo-700">
+                                รวม {product.merged_skus.join(", ")}
+                              </span>
+                            )}
 
                             <span className="text-xs text-slate-500">
                               · {product.lots.length} ล็อต

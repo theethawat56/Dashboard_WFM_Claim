@@ -27,6 +27,18 @@ export function canonicalSku(sku: string | null | undefined): string {
   return SKU_CANONICAL_ALIAS[trimmed.toUpperCase()] ?? trimmed;
 }
 
+/** Return the canonical SKU plus all known aliases that map to it. */
+export function skuAliasesFor(sku: string): string[] {
+  const canon = canonicalSku(sku);
+  const out = new Set<string>([sku.trim(), canon]);
+  for (const [alias, target] of Object.entries(SKU_CANONICAL_ALIAS)) {
+    if (target.toUpperCase() === canon.toUpperCase()) {
+      out.add(alias);
+    }
+  }
+  return [...out].filter(Boolean);
+}
+
 export type MatchTier = "green" | "orange" | "yellow" | "gray";
 export type RefDateSource = "warranty_start_date" | "create_date" | "none";
 

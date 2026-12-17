@@ -7,6 +7,7 @@ export interface PoSymptomCount {
 
 export interface PoQualityLine {
   sku: string;
+  merged_skus?: string[];
   product_name: string;
   quantity: number;
   unit_cost: number;
