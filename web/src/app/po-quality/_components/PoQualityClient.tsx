@@ -148,6 +148,11 @@ const THAI_MONTHS = [
   "ธ.ค.",
 ];
 
+const CURRENT_YEAR = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Bangkok",
+  year: "numeric",
+}).format(new Date());
+
 function fmtNum(n: number): string {
   return n.toLocaleString("th-TH");
 }
@@ -244,7 +249,7 @@ export function PoQualityClient() {
 
   // Filters
   const [warrantyOnly, setWarrantyOnly] = useState(true);
-  const [year, setYear] = useState<string>("all");
+  const [year, setYear] = useState<string>(CURRENT_YEAR);
   const [supplier, setSupplier] = useState<string>("");
   const [sku, setSku] = useState<string>("");
   const [search, setSearch] = useState<string>("");
@@ -701,7 +706,7 @@ export function PoQualityClient() {
     Boolean(sku) ||
     Boolean(search.trim()) ||
     gradeFilter !== "all" ||
-    year !== "all";
+    year !== CURRENT_YEAR;
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -823,7 +828,9 @@ export function PoQualityClient() {
           <Card className="border-slate-200">
             <CardContent className="p-4">
               <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-                <span>Claim Rate เฉลี่ย</span>
+                <span>
+                  Claim Rate เฉลี่ย ({year === "all" ? "ทุกปี" : `ปี ${year}`})
+                </span>
                 <TrendingUp className="h-4 w-4 text-blue-500" />
               </div>
               <p className="mt-1.5 text-2xl font-bold text-slate-900">
@@ -949,12 +956,13 @@ export function PoQualityClient() {
                 <select
                   value={year}
                   onChange={(e) => setYear(e.target.value)}
-                  className="h-9 w-24 rounded-md border border-slate-200 bg-white px-2 text-sm text-slate-800 focus:border-slate-400 focus:outline-none"
+                  className="h-9 w-28 rounded-md border border-slate-200 bg-white px-2 text-sm text-slate-800 focus:border-slate-400 focus:outline-none"
                 >
-                  <option value="all">ทุกปี</option>
-                  <option value="2026">2026</option>
+                  <option value={CURRENT_YEAR}>ปีนี้ ({CURRENT_YEAR})</option>
+                  {CURRENT_YEAR !== "2026" && <option value="2026">2026</option>}
                   <option value="2025">2025</option>
                   <option value="2024">2024</option>
+                  <option value="all">ทุกปี</option>
                 </select>
 
                 <select
@@ -1029,7 +1037,7 @@ export function PoQualityClient() {
                       setSku("");
                       setSearch("");
                       setGradeFilter("all");
-                      setYear("all");
+                      setYear(CURRENT_YEAR);
                     }}
                     className="font-medium text-blue-600 hover:underline"
                   >
