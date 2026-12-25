@@ -2,6 +2,7 @@ import { getDb } from "../db";
 import { ensureNewColumns } from "../migrate";
 import { bangkokDate } from "../bangkokDate";
 import { canonicalSku } from "../sync/poMatch";
+import { groupByPhysicalUnit } from "../unitDedup";
 import { ensureClaimCompTables } from "./claimCompensations";
 import { listPortalFactories, matchFactoryId } from "./factoryPortalDecisions";
 import { confirmedSkuFactories } from "./skuFactoryMap";
@@ -136,6 +137,10 @@ export async function getFactoryRecovery(
           COALESCE(t.status, '') AS task_status,
           COALESCE(TRIM(td.sku), TRIM(d.sku), TRIM(m.sku), '') AS sku,
           COALESCE(TRIM(td.product_model), '') AS product_model,
+          TRIM(COALESCE(td.warranty_id, '')) AS warranty_id,
+          TRIM(COALESCE(td.customer_guid, '')) AS customer_guid,
+          TRIM(COALESCE(td.warranty_serial, '')) AS warranty_serial,
+          TRIM(COALESCE(td.product_serial, '')) AS product_serial,
           COALESCE(m.supplier_name, '') AS supplier_name,
           m.unit_cost AS match_unit_cost,
           d.factory_id AS decision_factory_id,
@@ -475,13 +480,35 @@ export async function getFactoryRecovery(
     globalByType[compType].cases += linked.length;
   }
 
-  // 2. Aggregate requested cases (how many cases sent to factory + estimated requested cost + status)
+  // 2. Aggregate requested cases deduplicated to unique physical units (1 physical machine = 1 requested unit)
+  type ReqItem = {
+    id: string;
+    taskNumber: string;
+    sku: string;
+    modelHint: string;
+    factoryId: string;
+    factoryName: string;
+    unitCost: number;
+    state: "recovered" | "proposed" | "waiting" | "rejected";
+    refDate: string;
+    warrantyId: string | null;
+    customerGuid: string | null;
+    warrantySerial: string | null;
+    productSerial: string | null;
+  };
+  const STATE_RANK: Record<ReqItem["state"], number> = {
+    recovered: 4,
+    proposed: 3,
+    waiting: 2,
+    rejected: 1,
+  };
+
+  const reqItems: ReqItem[] = [];
   for (const raw of requestedRes.rows) {
     const r = raw as Record<string, unknown>;
     const taskId = String(r.task_id ?? "");
     const taskStatus = String(r.task_status ?? "");
     const hasComp = compByTask.has(taskId);
-    // Keep non-voided tasks, plus any task that already has recorded compensation
     if (taskStatus === "VOIDED" && !hasComp) continue;
 
     const openedOn = r.opened_on != null ? String(r.opened_on).slice(0, 10) : "";
@@ -497,28 +524,58 @@ export async function getFactoryRecovery(
       r.decision_factory_id != null ? String(r.decision_factory_id) : null;
 
     const resolved = resolveFactory(decisionFactoryId, rawSku, supplierName);
-    const fb = ensureFactory(resolved.id, resolved.name);
-    const mb = ensureModel(fb, rawSku, modelHint);
-
     const matchUnitCost = r.match_unit_cost != null ? Number(r.match_unit_cost) : 0;
     const fallbackUnitCost =
       skuMeta.get(rawSku)?.unit_cost ?? skuMeta.get(canonicalSku(rawSku))?.unit_cost ?? 0;
     const unitCost = matchUnitCost > 0 ? matchUnitCost : fallbackUnitCost;
 
-    fb.requested_cases += 1;
-    fb.requested_value += unitCost;
-    mb.requested_cases += 1;
-    mb.requested_value += unitCost;
-
     const decision = String(r.decision ?? "");
     const decStatus = String(r.decision_status ?? "");
-    if (hasComp) {
+    let state: ReqItem["state"] = "waiting";
+    if (hasComp) state = "recovered";
+    else if (decision === "rejected" || decStatus === "rejected") state = "rejected";
+    else if (decStatus === "proposed") state = "proposed";
+
+    reqItems.push({
+      id: taskId,
+      taskNumber: String(r.task_number ?? ""),
+      sku: rawSku,
+      modelHint,
+      factoryId: resolved.id,
+      factoryName: resolved.name,
+      unitCost,
+      state,
+      refDate,
+      warrantyId: String(r.warranty_id ?? "") || null,
+      customerGuid: String(r.customer_guid ?? "") || null,
+      warrantySerial: String(r.warranty_serial ?? "") || null,
+      productSerial: String(r.product_serial ?? "") || null,
+    });
+  }
+
+  for (const unitGroup of groupByPhysicalUnit(reqItems)) {
+    unitGroup.sort(
+      (a, b) =>
+        STATE_RANK[b.state] - STATE_RANK[a.state] ||
+        b.refDate.localeCompare(a.refDate) ||
+        b.taskNumber.localeCompare(a.taskNumber)
+    );
+    const rep = unitGroup[0];
+    const fb = ensureFactory(rep.factoryId, rep.factoryName);
+    const mb = ensureModel(fb, rep.sku, rep.modelHint);
+
+    fb.requested_cases += 1;
+    fb.requested_value += rep.unitCost;
+    mb.requested_cases += 1;
+    mb.requested_value += rep.unitCost;
+
+    if (rep.state === "recovered") {
       fb.recovered_cases += 1;
       mb.recovered_cases += 1;
-    } else if (decision === "rejected" || decStatus === "rejected") {
+    } else if (rep.state === "rejected") {
       fb.rejected_cases += 1;
       mb.rejected_cases += 1;
-    } else if (decStatus === "proposed") {
+    } else if (rep.state === "proposed") {
       fb.proposed_cases += 1;
       fb.waiting_cases += 1;
       mb.waiting_cases += 1;

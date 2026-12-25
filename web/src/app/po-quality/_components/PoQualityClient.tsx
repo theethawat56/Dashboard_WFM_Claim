@@ -1391,7 +1391,15 @@ export function PoQualityClient() {
                                                     {loadedCases.map((c) => (
                                                       <tr key={c.task_id}>
                                                         <td className="px-2.5 py-1 font-mono font-medium text-slate-900">
-                                                          {c.task_number}
+                                                          <span>{c.task_number}</span>
+                                                          {(c.repeat_count ?? 1) > 1 && (
+                                                            <span
+                                                              title={`เคสเดิมของเครื่องนี้: ${(c.related_task_numbers ?? []).join(", ")}`}
+                                                              className="ml-1.5 rounded bg-amber-100 px-1 py-0.5 font-sans text-[10px] font-semibold text-amber-800"
+                                                            >
+                                                              ซ้ำ {c.repeat_count}×
+                                                            </span>
+                                                          )}
                                                         </td>
                                                         <td className="px-2.5 py-1">
                                                           <span
@@ -1758,7 +1766,15 @@ export function PoQualityClient() {
                                       {loadedCases.map((c) => (
                                         <tr key={c.task_id} className="hover:bg-slate-50">
                                           <td className="px-3 py-1.5 font-mono font-medium text-slate-900">
-                                            {c.task_number}
+                                            <span>{c.task_number}</span>
+                                            {(c.repeat_count ?? 1) > 1 && (
+                                              <span
+                                                title={`เคสเดิมของเครื่องนี้: ${(c.related_task_numbers ?? []).join(", ")}`}
+                                                className="ml-1.5 rounded bg-amber-100 px-1 py-0.5 font-sans text-[10px] font-semibold text-amber-800"
+                                              >
+                                                ซ้ำ {c.repeat_count}×
+                                              </span>
+                                            )}
                                           </td>
                                           <td className="px-3 py-1.5">
                                             <span

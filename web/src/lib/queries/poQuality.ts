@@ -2,6 +2,7 @@ import { getDb } from "../db";
 import { ensureNewColumns } from "../migrate";
 import { SQL_NOT_VOIDED } from "../taskStatus";
 import { sqlInWarranty } from "../warrantyBuffer";
+import { groupByPhysicalUnit } from "../unitDedup";
 import {
   computeQualityGrade,
   type PoQualityCaseRow,
@@ -104,7 +105,7 @@ export async function getPoQualityData(opts: {
     matchWhere.push(sqlInWarranty());
   }
 
-  const [linesRes, matchesRes, symptomsRes, syncRes] = await Promise.all([
+  const [linesRes, matchTasksRes, syncRes] = await Promise.all([
     db.execute({
       sql: `
         SELECT
@@ -134,93 +135,105 @@ export async function getPoQualityData(opts: {
     }),
     db.execute(`
       SELECT
+        m.task_id,
+        m.task_number,
         m.po_id,
         TRIM(m.sku) AS sku,
-        SUM(CASE WHEN m.task_type = 'claim' THEN 1 ELSE 0 END) AS claim_count,
-        SUM(CASE WHEN m.task_type = 'repair' THEN 1 ELSE 0 END) AS repair_count,
-        COALESCE(SUM(CASE WHEN m.task_type = 'claim' THEN COALESCE(m.unit_cost, 0) ELSE 0 END), 0) AS damage_claim
+        m.task_type,
+        COALESCE(m.unit_cost, 0) AS unit_cost,
+        t.timestamp AS ts,
+        TRIM(COALESCE(td.warranty_id, '')) AS warranty_id,
+        TRIM(COALESCE(td.customer_guid, '')) AS customer_guid,
+        TRIM(COALESCE(td.warranty_serial, '')) AS warranty_serial,
+        TRIM(COALESCE(td.product_serial, '')) AS product_serial,
+        TRIM(COALESCE(td.issue_group, '')) AS issue_group,
+        TRIM(COALESCE(td.issue_description, '')) AS issue_description
       FROM po_case_matches m
       JOIN tasks t ON t.id = m.task_id
       LEFT JOIN task_details td ON td.task_id = m.task_id
       WHERE ${matchWhere.join(" AND ")}
-      GROUP BY m.po_id, TRIM(m.sku)
-    `),
-    db.execute(`
-      SELECT
-        m.po_id,
-        TRIM(m.sku) AS sku,
-        CASE WHEN NULLIF(TRIM(td.issue_group), '') IS NOT NULL THEN 1 ELSE 0 END AS is_group,
-        COALESCE(
-          NULLIF(TRIM(td.issue_group), ''),
-          NULLIF(TRIM(td.issue_description), '')
-        ) AS symptom,
-        COUNT(*) AS c
-      FROM po_case_matches m
-      JOIN tasks t ON t.id = m.task_id
-      LEFT JOIN task_details td ON td.task_id = m.task_id
-      WHERE ${matchWhere.join(" AND ")}
-        AND m.task_type = 'claim'
-        AND COALESCE(NULLIF(TRIM(td.issue_group), ''), NULLIF(TRIM(td.issue_description), '')) IS NOT NULL
-      GROUP BY m.po_id, TRIM(m.sku), is_group, symptom
-      ORDER BY is_group DESC, c DESC
     `),
     db.execute(
       `SELECT finished_at FROM sync_log WHERE sync_type = 'purchase_orders' ORDER BY id DESC LIMIT 1`
     ),
   ]);
 
+  // Deduplicate matched cases to unique physical units (1 machine = counted once; claim takes priority over repair)
+  const rawMatches = (matchTasksRes.rows as Record<string, unknown>[]).map((r) => ({
+    id: String(r.task_id ?? ""),
+    taskNumber: String(r.task_number ?? ""),
+    poId: Number(r.po_id),
+    sku: mergePoQualitySku(String(r.sku ?? "")),
+    taskType: String(r.task_type ?? ""),
+    unitCost: Number(r.unit_cost ?? 0),
+    ts: Number(r.ts ?? 0),
+    warrantyId: String(r.warranty_id ?? "") || null,
+    customerGuid: String(r.customer_guid ?? "") || null,
+    warrantySerial: String(r.warranty_serial ?? "") || null,
+    productSerial: String(r.product_serial ?? "") || null,
+    issueGroup: String(r.issue_group ?? ""),
+    issueDescription: String(r.issue_description ?? ""),
+  }));
+
+  const uniqueMatches = groupByPhysicalUnit(rawMatches).map((group) => {
+    group.sort((a, b) => {
+      const aClaim = a.taskType === "claim" ? 1 : 0;
+      const bClaim = b.taskType === "claim" ? 1 : 0;
+      if (aClaim !== bClaim) return bClaim - aClaim;
+      return b.ts - a.ts || b.taskNumber.localeCompare(a.taskNumber);
+    });
+    return group[0];
+  });
+
   const matchMap = new Map<
     string,
     { claim_count: number; repair_count: number; damage_claim: number }
   >();
-  for (const raw of matchesRes.rows) {
-    const r = raw as Record<string, unknown>;
-    const mergedSku = mergePoQualitySku(String(r.sku ?? ""));
-    const key = `${Number(r.po_id)}::${mergedSku}`;
+  const lineSymptomAgg = new Map<string, Map<string, { count: number; isGroup: number }>>();
+  const poSymptomMap = new Map<number, Map<string, { count: number; isGroup: number }>>();
+
+  for (const m of uniqueMatches) {
+    const key = `${m.poId}::${m.sku}`;
     const prev = matchMap.get(key) ?? {
       claim_count: 0,
       repair_count: 0,
       damage_claim: 0,
     };
-    prev.claim_count += Number(r.claim_count ?? 0);
-    prev.repair_count += Number(r.repair_count ?? 0);
-    prev.damage_claim += Number(r.damage_claim ?? 0);
+    if (m.taskType === "claim") {
+      prev.claim_count += 1;
+      prev.damage_claim += m.unitCost;
+    } else if (m.taskType === "repair") {
+      prev.repair_count += 1;
+    }
     matchMap.set(key, prev);
-  }
 
-  const lineSymptomAgg = new Map<string, Map<string, { count: number; isGroup: number }>>();
-  const poSymptomMap = new Map<number, Map<string, { count: number; isGroup: number }>>();
-  for (const raw of symptomsRes.rows) {
-    const r = raw as Record<string, unknown>;
-    const poId = Number(r.po_id);
-    const mergedSku = mergePoQualitySku(String(r.sku ?? ""));
-    const symptom = cleanSymptomLabel(String(r.symptom ?? ""));
-    const count = Number(r.c ?? 0);
-    const isGroup = Number(r.is_group ?? 0);
-    if (!symptom || count <= 0) continue;
+    if (m.taskType === "claim") {
+      const isGroup = m.issueGroup ? 1 : 0;
+      const symptom = cleanSymptomLabel(m.issueGroup || m.issueDescription);
+      if (symptom) {
+        let lMap = lineSymptomAgg.get(key);
+        if (!lMap) {
+          lMap = new Map<string, { count: number; isGroup: number }>();
+          lineSymptomAgg.set(key, lMap);
+        }
+        const prevL = lMap.get(symptom);
+        lMap.set(symptom, {
+          count: (prevL?.count ?? 0) + 1,
+          isGroup: Math.max(prevL?.isGroup ?? 0, isGroup),
+        });
 
-    const lineKey = `${poId}::${mergedSku}`;
-    let lMap = lineSymptomAgg.get(lineKey);
-    if (!lMap) {
-      lMap = new Map<string, { count: number; isGroup: number }>();
-      lineSymptomAgg.set(lineKey, lMap);
+        let poMap = poSymptomMap.get(m.poId);
+        if (!poMap) {
+          poMap = new Map<string, { count: number; isGroup: number }>();
+          poSymptomMap.set(m.poId, poMap);
+        }
+        const prevP = poMap.get(symptom);
+        poMap.set(symptom, {
+          count: (prevP?.count ?? 0) + 1,
+          isGroup: Math.max(prevP?.isGroup ?? 0, isGroup),
+        });
+      }
     }
-    const prevL = lMap.get(symptom);
-    lMap.set(symptom, {
-      count: (prevL?.count ?? 0) + count,
-      isGroup: Math.max(prevL?.isGroup ?? 0, isGroup),
-    });
-
-    let poMap = poSymptomMap.get(poId);
-    if (!poMap) {
-      poMap = new Map<string, { count: number; isGroup: number }>();
-      poSymptomMap.set(poId, poMap);
-    }
-    const prev = poMap.get(symptom);
-    poMap.set(symptom, {
-      count: (prev?.count ?? 0) + count,
-      isGroup: Math.max(prev?.isGroup ?? 0, isGroup),
-    });
   }
 
   const lineSymptomMap = new Map<string, PoSymptomCount[]>();
@@ -473,6 +486,10 @@ export async function getPoQualityCases(
         TRIM(m.sku) AS sku,
         COALESCE(TRIM(td.product_model), '') AS product_model,
         COALESCE(TRIM(td.product_serial), '') AS product_serial,
+        TRIM(COALESCE(td.warranty_id, '')) AS warranty_id,
+        TRIM(COALESCE(td.customer_guid, '')) AS customer_guid,
+        TRIM(COALESCE(td.warranty_serial, '')) AS warranty_serial,
+        t.timestamp AS ts,
         date(datetime(t.timestamp / 1000, 'unixepoch', '+7 hours')) AS opened_on,
         substr(COALESCE(td.warranty_start_date, ''), 1, 10) AS warranty_start_date,
         COALESCE(TRIM(td.issue_group), '') AS issue_group,
@@ -486,18 +503,25 @@ export async function getPoQualityCases(
       ORDER BY
         CASE WHEN m.task_type = 'claim' THEN 0 ELSE 1 END,
         t.timestamp DESC
-      LIMIT 300
+      LIMIT 600
     `,
     args,
   });
 
-  return (res.rows as Record<string, unknown>[]).map((r) => ({
+  const rawRows = (res.rows as Record<string, unknown>[]).map((r) => ({
+    id: String(r.task_id ?? ""),
     task_id: String(r.task_id ?? ""),
     task_number: String(r.task_number ?? ""),
+    taskNumber: String(r.task_number ?? ""),
     task_type: String(r.task_type ?? ""),
     sku: String(r.sku ?? ""),
     product_model: String(r.product_model ?? ""),
     product_serial: String(r.product_serial ?? ""),
+    productSerial: String(r.product_serial ?? ""),
+    warrantyId: String(r.warranty_id ?? "") || null,
+    customerGuid: String(r.customer_guid ?? "") || null,
+    warrantySerial: String(r.warranty_serial ?? "") || null,
+    ts: Number(r.ts ?? 0),
     opened_on: r.opened_on != null ? String(r.opened_on) : null,
     warranty_start_date:
       r.warranty_start_date && String(r.warranty_start_date).trim()
@@ -508,4 +532,42 @@ export async function getPoQualityCases(
     match_tier: String(r.match_tier ?? ""),
     unit_cost: r.unit_cost != null ? Number(r.unit_cost) : null,
   }));
+
+  return groupByPhysicalUnit(rawRows)
+    .map((group) => {
+      group.sort((a, b) => {
+        const aClaim = a.task_type === "claim" ? 1 : 0;
+        const bClaim = b.task_type === "claim" ? 1 : 0;
+        if (aClaim !== bClaim) return bClaim - aClaim;
+        return b.ts - a.ts || b.task_number.localeCompare(a.task_number);
+      });
+      const primary = group[0];
+      const related = group
+        .filter((x) => x.task_id !== primary.task_id)
+        .map((x) => x.task_number)
+        .filter(Boolean);
+      return {
+        task_id: primary.task_id,
+        task_number: primary.task_number,
+        task_type: primary.task_type,
+        sku: primary.sku,
+        product_model: primary.product_model,
+        product_serial: primary.product_serial,
+        opened_on: primary.opened_on,
+        warranty_start_date: primary.warranty_start_date,
+        issue_group: primary.issue_group,
+        issue_description: primary.issue_description,
+        match_tier: primary.match_tier,
+        unit_cost: primary.unit_cost,
+        repeat_count: group.length,
+        related_task_numbers: related,
+      };
+    })
+    .sort((a, b) => {
+      const aClaim = a.task_type === "claim" ? 0 : 1;
+      const bClaim = b.task_type === "claim" ? 0 : 1;
+      if (aClaim !== bClaim) return aClaim - bClaim;
+      return (b.opened_on ?? "").localeCompare(a.opened_on ?? "") || b.task_number.localeCompare(a.task_number);
+    })
+    .slice(0, 300);
 }

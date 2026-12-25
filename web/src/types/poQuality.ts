@@ -65,6 +65,8 @@ export interface PoQualityCaseRow {
   issue_description: string;
   match_tier: string;
   unit_cost: number | null;
+  repeat_count?: number;
+  related_task_numbers?: string[];
 }
 
 export function computeQualityGrade(claimCount: number, claimRatePct: number): QualityGrade {
