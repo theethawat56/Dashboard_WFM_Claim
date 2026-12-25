@@ -1,5 +1,6 @@
 import { getDb } from "./db";
 import { listFactories, resolveFactoryId } from "./factories";
+import { groupByPhysicalUnit } from "./unitDedup";
 
 export type ClaimRateCase = {
   taskId: string;
@@ -74,7 +75,8 @@ export async function listFactoryClaimRates(factoryId: string): Promise<FactoryC
   };
 
   const days = daysExpr();
-  const result = await getDb().execute(`
+  const [poLinesRes, caseResult] = await Promise.all([
+    getDb().execute(`
       SELECT
         p.id AS po_id,
         COALESCE(NULLIF(NULLIF(TRIM(p.reference), ''), '-'), p.po_number) AS po_number,
@@ -82,8 +84,7 @@ export async function listFactoryClaimRates(factoryId: string): Promise<FactoryC
         p.supplier_name,
         l.sku,
         l.product_name,
-        l.quantity,
-        COALESCE(m.matched_cases, 0) AS matched_cases
+        l.quantity
       FROM (
         SELECT po_id, TRIM(sku) AS sku,
                MAX(product_name) AS product_name,
@@ -93,42 +94,56 @@ export async function listFactoryClaimRates(factoryId: string): Promise<FactoryC
         GROUP BY po_id, TRIM(sku)
       ) l
       JOIN purchase_orders p ON p.id = l.po_id
-      LEFT JOIN (
-        SELECT m.po_id, TRIM(m.sku) AS sku, COUNT(*) AS matched_cases
-        FROM po_case_matches m
-        JOIN tasks t ON t.id = m.task_id
-        LEFT JOIN task_details td ON td.task_id = m.task_id
-        WHERE m.match_tier != 'gray'
-          AND m.po_id IS NOT NULL
-          AND t.status != 'VOIDED'
-          AND m.task_type = 'claim'
-          AND ${days} IS NOT NULL
-          AND ${days} <= 365
-        GROUP BY m.po_id, TRIM(m.sku)
-      ) m ON m.po_id = l.po_id AND m.sku = l.sku
       WHERE p.is_foreign = 1
         AND p.is_foc = 0
         AND p.status IN ('Success', 'Partial Transfer')
         AND l.sku IS NOT NULL
         AND TRIM(l.sku) != ''
       ORDER BY p.po_date DESC, po_number, l.sku
-    `);
+    `),
+    getDb().execute(`
+      SELECT
+        m.po_id,
+        TRIM(m.sku) AS sku,
+        m.task_id,
+        m.task_number,
+        p.supplier_name,
+        date(datetime(t.timestamp / 1000, 'unixepoch', '+7 hours')) AS opened_on,
+        td.product_serial AS serial,
+        td.warranty_id,
+        td.customer_guid,
+        td.warranty_serial
+      FROM po_case_matches m
+      JOIN tasks t ON t.id = m.task_id
+      JOIN purchase_orders p ON p.id = m.po_id
+      LEFT JOIN task_details td ON td.task_id = m.task_id
+      WHERE m.match_tier != 'gray'
+        AND m.po_id IS NOT NULL
+        AND t.status != 'VOIDED'
+        AND m.task_type = 'claim'
+        AND ${days} IS NOT NULL
+        AND ${days} <= 365
+        AND p.is_foreign = 1
+        AND p.is_foc = 0
+        AND p.status IN ('Success', 'Partial Transfer')
+      ORDER BY opened_on DESC, m.task_number
+    `),
+  ]);
 
   const grouped = new Map<number, ClaimRatePo>();
-  for (const raw of result.rows) {
+  for (const raw of poLinesRes.rows) {
     const row = raw as Record<string, unknown>;
     const sku = String(row.sku ?? "");
     const supplierName = row.supplier_name != null ? String(row.supplier_name) : null;
     if (lineFactoryId(sku, supplierName) !== factoryId) continue;
     const poId = Number(row.po_id);
     const quantity = Number(row.quantity ?? 0);
-    const claims = Number(row.matched_cases ?? 0);
     const line: ClaimRateLine = {
       sku,
       productName: String(row.product_name ?? "").trim() || sku,
       quantity,
-      claims,
-      claimRatePct: rate(claims, quantity),
+      claims: 0,
+      claimRatePct: rate(0, quantity),
       cases: [],
     };
     const existing = grouped.get(poId);
@@ -147,6 +162,61 @@ export async function listFactoryClaimRates(factoryId: string): Promise<FactoryC
     }
   }
 
+  // Deduplicate matched claim cases to unique physical units for this factory
+  const factoryClaims: {
+    id: string;
+    poId: number;
+    sku: string;
+    taskNumber: string;
+    openedOn: string | null;
+    productSerial: string;
+    warrantyId: string | null;
+    customerGuid: string | null;
+    warrantySerial: string | null;
+  }[] = [];
+
+  for (const raw of caseResult.rows) {
+    const row = raw as Record<string, unknown>;
+    const sku = String(row.sku ?? "");
+    const supplierName = row.supplier_name != null ? String(row.supplier_name) : null;
+    if (lineFactoryId(sku, supplierName) !== factoryId) continue;
+    factoryClaims.push({
+      id: String(row.task_id ?? ""),
+      poId: Number(row.po_id),
+      sku,
+      taskNumber: String(row.task_number ?? ""),
+      openedOn: row.opened_on != null ? String(row.opened_on) : null,
+      productSerial: row.serial != null ? String(row.serial).trim() : "",
+      warrantyId: row.warranty_id != null ? String(row.warranty_id).trim() || null : null,
+      customerGuid: row.customer_guid != null ? String(row.customer_guid).trim() || null : null,
+      warrantySerial: row.warranty_serial != null ? String(row.warranty_serial).trim() || null : null,
+    });
+  }
+
+  const uniqueClaims = groupByPhysicalUnit(factoryClaims).map((unitCases) => {
+    unitCases.sort(
+      (a, b) =>
+        (b.openedOn ?? "").localeCompare(a.openedOn ?? "") ||
+        b.taskNumber.localeCompare(a.taskNumber)
+    );
+    return unitCases[0];
+  });
+
+  for (const c of uniqueClaims) {
+    const po = grouped.get(c.poId);
+    const line = po?.lines.find((item) => item.sku === c.sku);
+    if (!line) continue;
+    if (line.cases.some((item) => item.taskId === c.id)) continue;
+    line.cases.push({
+      taskId: c.id,
+      taskNumber: c.taskNumber,
+      openedOn: c.openedOn,
+      serial: c.productSerial,
+    });
+    line.claims = line.cases.length;
+    line.claimRatePct = rate(line.claims, line.quantity);
+  }
+
   const pos = [...grouped.values()].map((po) => {
     const quantity = po.lines.reduce((sum, line) => sum + line.quantity, 0);
     const claims = po.lines.reduce((sum, line) => sum + line.claims, 0);
@@ -154,48 +224,6 @@ export async function listFactoryClaimRates(factoryId: string): Promise<FactoryC
     return { ...po, quantity, claims, claimRatePct: rate(claims, quantity) };
   });
   pos.sort((a, b) => (b.claimRatePct ?? -1) - (a.claimRatePct ?? -1) || (b.poDate ?? "").localeCompare(a.poDate ?? ""));
-
-  const caseResult = await getDb().execute(`
-      SELECT
-        m.po_id,
-        TRIM(m.sku) AS sku,
-        m.task_id,
-        m.task_number,
-        p.supplier_name,
-        date(datetime(t.timestamp / 1000, 'unixepoch', '+7 hours')) AS opened_on,
-        td.product_serial AS serial
-      FROM po_case_matches m
-      JOIN tasks t ON t.id = m.task_id
-      JOIN purchase_orders p ON p.id = m.po_id
-      LEFT JOIN task_details td ON td.task_id = m.task_id
-      WHERE m.match_tier != 'gray'
-        AND m.po_id IS NOT NULL
-        AND t.status != 'VOIDED'
-        AND m.task_type = 'claim'
-        AND ${days} IS NOT NULL
-        AND ${days} <= 365
-        AND p.is_foreign = 1
-        AND p.is_foc = 0
-        AND p.status IN ('Success', 'Partial Transfer')
-      ORDER BY opened_on DESC, m.task_number
-    `);
-  for (const raw of caseResult.rows) {
-    const row = raw as Record<string, unknown>;
-    const sku = String(row.sku ?? "");
-    const supplierName = row.supplier_name != null ? String(row.supplier_name) : null;
-    if (lineFactoryId(sku, supplierName) !== factoryId) continue;
-    const po = grouped.get(Number(row.po_id));
-    const line = po?.lines.find((item) => item.sku === sku);
-    if (!line) continue;
-    const taskId = String(row.task_id ?? "");
-    if (line.cases.some((item) => item.taskId === taskId)) continue;
-    line.cases.push({
-      taskId,
-      taskNumber: String(row.task_number ?? ""),
-      openedOn: row.opened_on != null ? String(row.opened_on) : null,
-      serial: row.serial != null ? String(row.serial).trim() : "",
-    });
-  }
 
   const quantity = pos.reduce((sum, po) => sum + po.quantity, 0);
   const claims = pos.reduce((sum, po) => sum + po.claims, 0);

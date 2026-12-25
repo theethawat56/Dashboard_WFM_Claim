@@ -29,6 +29,8 @@ export type BoardCase = {
   poId: number | null;
   poNumber: string | null;
   poDate: string | null;
+  repeatCount: number;
+  relatedCaseNumbers: string[];
   files: CaseMediaFile[];
 };
 
@@ -78,7 +80,9 @@ function historyStamp(row: BoardCase): string {
 }
 
 function matchesSearch(row: BoardCase, needle: string): boolean {
-  return [row.taskNumber, row.serial, row.model, row.sku].some((value) => value.toLowerCase().includes(needle));
+  return [row.taskNumber, row.serial, row.model, row.sku, ...row.relatedCaseNumbers].some((value) =>
+    value.toLowerCase().includes(needle)
+  );
 }
 
 export function CaseBoard({
@@ -308,10 +312,23 @@ export function CaseBoard({
                 <h2 className="font-semibold text-slate-950">{row.taskNumber}</h2>
                 <p className="text-sm text-slate-600">{row.model || row.sku || "Unknown model"}</p>
               </div>
-              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
-                {STATUS_LABEL[row.status]}
-              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {row.repeatCount > 1 && (
+                  <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900">
+                    Repeat repair ({row.repeatCount}×)
+                  </span>
+                )}
+                <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
+                  {STATUS_LABEL[row.status]}
+                </span>
+              </div>
             </div>
+            {row.relatedCaseNumbers.length > 0 && (
+              <p className="mt-2 rounded-md bg-amber-50/80 px-2.5 py-1.5 text-xs text-amber-900">
+                <span className="font-medium">Same physical unit — prior cases: </span>
+                {row.relatedCaseNumbers.join(", ")}
+              </p>
+            )}
             <dl className="mt-3 grid gap-2 text-sm text-slate-700 sm:grid-cols-2">
               <div>SKU: {row.sku || "—"}</div>
               <div>Serial number: {row.serial || "—"}</div>

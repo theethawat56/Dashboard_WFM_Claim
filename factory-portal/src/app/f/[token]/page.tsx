@@ -49,6 +49,8 @@ export default async function FactoryPage({ params }: { params: Promise<{ token:
         poId: row.poId,
         poNumber: row.poNumber,
         poDate: row.poDate,
+        repeatCount: row.repeatCount,
+        relatedCaseNumbers: row.relatedCaseNumbers,
         files: (media.get(row.taskNumber) ?? []).map(({ kind, label }) => ({ kind, label })),
       }))}
       mediaUnavailable={mediaUnavailable}

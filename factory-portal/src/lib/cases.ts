@@ -2,6 +2,7 @@ import { getDb } from "./db";
 import { thisYearRange } from "./bangkok";
 import { type CaseStatus, type CompType } from "./compensation";
 import { ensurePortal, listFactories, resolveFactoryId, type FactoryRecord } from "./factories";
+import { groupByPhysicalUnit } from "./unitDedup";
 
 const SKU_CANONICAL_ALIAS: Record<string, string> = {
   ATB92116: "ATB092116",
@@ -44,6 +45,12 @@ export type PortalCase = {
   poId: number | null;
   poNumber: string | null;
   poDate: string | null;
+  repeatCount: number;
+  relatedCaseNumbers: string[];
+  /** Internal physical-unit matching fields (populated during query). */
+  warrantyId?: string | null;
+  customerGuid?: string | null;
+  warrantySerial?: string | null;
 };
 
 const WARRANTY_DAYS = 365;
@@ -206,6 +213,11 @@ function mapTask(
     poId: po?.poId ?? null,
     poNumber: po?.poNumber ?? null,
     poDate: po?.poDate ?? null,
+    repeatCount: 1,
+    relatedCaseNumbers: [],
+    warrantyId: row.warranty_id != null ? String(row.warranty_id).trim() || null : null,
+    customerGuid: row.customer_guid != null ? String(row.customer_guid).trim() || null : null,
+    warrantySerial: row.warranty_serial != null ? String(row.warranty_serial).trim() || null : null,
   };
 }
 
@@ -312,6 +324,9 @@ async function selectOpenCases(): Promise<PortalCase[]> {
         td.sku,
         td.product_model,
         td.product_serial,
+        td.warranty_id,
+        td.customer_guid,
+        td.warranty_serial,
         m.supplier_name,
         ${symptomExpr()} AS symptom,
         ${opened} AS opened_on,
@@ -374,6 +389,9 @@ async function selectHistory(factoryId: string): Promise<PortalCase[]> {
         td.sku,
         td.product_model,
         td.product_serial,
+        td.warranty_id,
+        td.customer_guid,
+        td.warranty_serial,
         m.supplier_name,
         ${symptomExpr()} AS symptom,
         ${opened} AS opened_on,
@@ -430,15 +448,81 @@ export async function replacementPoCost(sku: string): Promise<number | null> {
   return cost != null && cost > 0 ? cost : null;
 }
 
+const STATUS_PRIORITY: Record<CaseStatus, number> = {
+  confirmed: 6,
+  recorded: 5,
+  proposed: 4,
+  rejected: 3,
+  returned: 2,
+  waiting: 1,
+};
+
+function pickCanonicalCase(group: PortalCase[]): PortalCase {
+  if (group.length === 1) return group[0];
+  const sorted = [...group].sort((a, b) => {
+    const pa = STATUS_PRIORITY[a.status] ?? 0;
+    const pb = STATUS_PRIORITY[b.status] ?? 0;
+    if (pa !== pb) return pb - pa;
+    const aIsClm = a.taskNumber.startsWith("CLM-") ? 1 : 0;
+    const bIsClm = b.taskNumber.startsWith("CLM-") ? 1 : 0;
+    if (aIsClm !== bIsClm) return bIsClm - aIsClm;
+    const oa = a.openedOn ?? "";
+    const ob = b.openedOn ?? "";
+    if (oa !== ob) return ob.localeCompare(oa);
+    return b.taskNumber.localeCompare(a.taskNumber);
+  });
+  const primary = sorted[0];
+  const related = group
+    .filter((item) => item.id !== primary.id)
+    .sort((a, b) => (a.openedOn ?? "").localeCompare(b.openedOn ?? "") || a.taskNumber.localeCompare(b.taskNumber))
+    .map((item) => item.taskNumber)
+    .filter(Boolean);
+  return {
+    ...primary,
+    repeatCount: group.length,
+    relatedCaseNumbers: related,
+  };
+}
+
+function dedupeCasesByUnit(cases: PortalCase[]): PortalCase[] {
+  const groups = groupByPhysicalUnit(
+    cases.map((c) => ({
+      ...c,
+      productSerial: c.serial,
+    }))
+  );
+  return groups.map((group) => pickCanonicalCase(group));
+}
+
 export async function listOpenCases(): Promise<PortalCase[]> {
-  return selectOpenCases();
+  const open = await selectOpenCases();
+  // Group per factory so distinct factories can never collide, and exclude any unit already compensated
+  const byFactory = new Map<string, PortalCase[]>();
+  for (const row of open) {
+    const arr = byFactory.get(row.factoryId);
+    if (arr) arr.push(row);
+    else byFactory.set(row.factoryId, [row]);
+  }
+  const out: PortalCase[] = [];
+  for (const [factoryId, rows] of byFactory) {
+    const history = await selectHistory(factoryId);
+    const seen = new Set(rows.map((r) => r.id));
+    const combined = [...rows, ...history.filter((h) => !seen.has(h.id))];
+    const deduped = dedupeCasesByUnit(combined);
+    for (const item of deduped) {
+      if (item.status !== "recorded" && item.status !== "confirmed") {
+        out.push(item);
+      }
+    }
+  }
+  return out;
 }
 
 export async function listFactoryCases(factoryId: string): Promise<PortalCase[]> {
   const open = (await selectOpenCases()).filter((row) => row.factoryId === factoryId);
   const history = await selectHistory(factoryId);
   const seen = new Set(open.map((row) => row.id));
-  return [...open, ...history.filter((row) => !seen.has(row.id))];
+  return dedupeCasesByUnit([...open, ...history.filter((row) => !seen.has(row.id))]);
 }
 
 export async function submitDecision(input: {
