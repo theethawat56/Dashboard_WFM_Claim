@@ -60,6 +60,75 @@ export interface RecoveryTimingStats {
   aging: WaitingAgingBuckets;
 }
 
+export interface StageTimingItem {
+  sample: number;
+  avg_days: number | null;
+  median_days: number | null;
+}
+
+export interface RecoveryStageTiming {
+  open_to_sent: StageTimingItem;
+  sent_to_responded: StageTimingItem;
+  responded_to_recovered: StageTimingItem;
+}
+
+export interface MonthlyRecoveryTrend {
+  month: string; // YYYY-MM
+  requested_cases: number;
+  recovered_cases: number;
+  rejected_cases: number;
+  net_flow: number;
+  recovered_amount: number;
+  recovered_cost_basis: number;
+  value_recovery_pct: number | null;
+  high_value_mix_pct: number | null;
+  approval_rate_pct: number | null;
+  avg_days_to_recover: number | null;
+  median_days_to_recover: number | null;
+  open_over_90d: number;
+}
+
+export type RejectionReasonTag =
+  | "evidence_missing"
+  | "out_of_warranty"
+  | "user_error"
+  | "disputed_defect"
+  | "other";
+
+export interface RejectionReasonBreakdownItem {
+  tag: RejectionReasonTag;
+  label: string;
+  count: number;
+  overturned: number;
+}
+
+export interface NegotiationPerformanceStats {
+  tracked_cases: number;
+  returned_cases: number;
+  ever_rejected_cases: number;
+  overturned_cases: number;
+  overturn_rate_pct: number | null;
+  upgraded_comp_cases: number;
+  negotiation_uplift_amount: number;
+  first_pass_rate_pct: number | null;
+  avg_rounds: number | null;
+  follow_up_total: number;
+  followed_up_cases: number;
+  avg_days_with_followup: number | null;
+  avg_days_without_followup: number | null;
+  rejection_reasons: RejectionReasonBreakdownItem[];
+}
+
+export interface DataReadinessBucket {
+  key: "complete" | "incomplete";
+  label: string;
+  cases: number;
+  recovered_cases: number;
+  rejected_cases: number;
+  recovery_pct: number;
+  avg_days: number | null;
+}
+
 export interface RecoveryCaseTimelineRow {
   task_id: string;
   task_number: string;
@@ -78,9 +147,23 @@ export interface RecoveryCaseTimelineRow {
   days_waiting: number | null;
   days_from_sent: number | null;
   days_from_responded: number | null;
+  days_open_to_sent: number | null;
+  days_sent_to_responded: number | null;
   comp_types: CompType[];
   recovered_amount: number;
   unit_cost: number;
+  round_count: number;
+  was_returned: boolean;
+  was_overturned: boolean;
+  initial_offer_amount: number | null;
+  uplift_amount: number | null;
+  follow_up_count: number;
+  last_followed_up_at: string | null;
+  requested_comp_type: CompType | null;
+  requested_amount: number | null;
+  handled_by: string | null;
+  rejection_reason: string | null;
+  has_complete_data: boolean;
 }
 
 export interface FactoryRecoveryRow {
@@ -117,6 +200,10 @@ export interface FactoryRecoveryResponse {
     batch_count: number;
   };
   timing: RecoveryTimingStats;
+  stage_timing: RecoveryStageTiming;
+  monthly_trends: MonthlyRecoveryTrend[];
+  negotiation: NegotiationPerformanceStats;
+  data_readiness: DataReadinessBucket[];
   by_type: CompTypeBreakdownItem[];
   factories: FactoryRecoveryRow[];
   timeline: RecoveryCaseTimelineRow[];

@@ -69,6 +69,23 @@ const SCHEMA = [
     task_number TEXT NOT NULL,
     FOREIGN KEY (batch_id) REFERENCES claim_comp_batches(id) ON DELETE CASCADE
   )`,
+  `CREATE TABLE IF NOT EXISTS factory_decision_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    task_number TEXT NOT NULL,
+    factory_id TEXT NOT NULL,
+    round_no INTEGER NOT NULL DEFAULT 1,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    decision TEXT,
+    comp_type TEXT,
+    amount REAL,
+    note TEXT,
+    reason TEXT,
+    reason_tag TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_fdh_task_id ON factory_decision_history(task_id)`,
 ];
 
 let ready = false;

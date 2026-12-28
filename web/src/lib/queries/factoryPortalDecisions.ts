@@ -5,6 +5,7 @@ import { resolveFactorySkus, skuInSql } from "../factoryClaimSkus";
 import { SQL_NOT_VOIDED } from "../taskStatus";
 import { sqlDaysToRepairExpr, sqlInWarranty } from "../warrantyBuffer";
 import { ensureClaimCompTables, insertBatch } from "./claimCompensations";
+import { recordDecisionHistory } from "./factoryNegotiation";
 import type { CompType } from "@/types/dashboard";
 
 /** First day a factory could open its claim link. */
@@ -329,28 +330,66 @@ export async function confirmFactoryDecision(taskId: string): Promise<{ ok: true
       tasks: [{ task_id: taskId, task_number: String(row.task_number ?? "") }],
     });
   }
+  const now = new Date().toISOString();
   await db.execute({
     sql: `UPDATE factory_portal_decisions SET status = 'confirmed', updated_at = ? WHERE task_id = ?`,
-    args: [new Date().toISOString(), taskId],
+    args: [now, taskId],
+  });
+  await recordDecisionHistory({
+    taskId,
+    taskNumber: String(row.task_number ?? ""),
+    factoryId: String(row.factory_id ?? ""),
+    actor: "team",
+    action: "confirmed",
+    decision: "approved",
+    compType,
+    amount: Number(row.amount ?? 0),
+    note: row.note != null ? String(row.note) : null,
+    createdAt: now,
   });
   return { ok: true };
 }
 
-export async function returnFactoryDecision(taskId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+export async function returnFactoryDecision(
+  taskId: string,
+  options?: { note?: string | null; reasonTag?: string | null }
+): Promise<{ ok: true } | { ok: false; error: string }> {
   await ensureFactoryPortal();
   const db = getDb();
   const result = await db.execute({
-    sql: `SELECT status FROM factory_portal_decisions WHERE task_id = ?`,
+    sql: `SELECT status, task_number, factory_id, decision, comp_type, amount, reason
+          FROM factory_portal_decisions WHERE task_id = ?`,
     args: [taskId],
   });
-  const status = result.rows[0] ? String((result.rows[0] as Record<string, unknown>).status ?? "") : "";
-  if (!status) return { ok: false, error: "ไม่พบคำตอบจากโรงงาน" };
+  const row = result.rows[0] as Record<string, unknown> | undefined;
+  const status = row ? String(row.status ?? "") : "";
+  if (!status || !row) return { ok: false, error: "ไม่พบคำตอบจากโรงงาน" };
   if (status !== "proposed" && status !== "rejected") {
     return { ok: false, error: "ตีกลับได้เฉพาะเคสที่รอทีมตรวจ" };
   }
+  const now = new Date().toISOString();
   await db.execute({
     sql: `UPDATE factory_portal_decisions SET status = 'returned', updated_at = ? WHERE task_id = ?`,
-    args: [new Date().toISOString(), taskId],
+    args: [now, taskId],
+  });
+  await recordDecisionHistory({
+    taskId,
+    taskNumber: String(row.task_number ?? ""),
+    factoryId: String(row.factory_id ?? ""),
+    actor: "team",
+    action: "returned",
+    decision:
+      String(row.decision) === "rejected"
+        ? "rejected"
+        : String(row.decision) === "approved"
+          ? "approved"
+          : null,
+    compType: row.comp_type != null ? String(row.comp_type) : null,
+    amount: row.amount != null ? Number(row.amount) : null,
+    note: options?.note ?? null,
+    reason: row.reason != null ? String(row.reason) : null,
+    reasonTag: options?.reasonTag ?? null,
+    createdAt: now,
   });
   return { ok: true };
 }

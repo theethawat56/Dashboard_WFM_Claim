@@ -4,13 +4,17 @@ import Link from "next/link";
 import { useMemo, useState } from "react";
 import {
   ArrowLeft,
+  ArrowRight,
   ChevronDown,
   ChevronRight,
   Clock,
   Hourglass,
+  MessageSquare,
   PackageCheck,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
+  TrendingUp,
 } from "lucide-react";
 import type { CompType } from "@/types/dashboard";
 import {
@@ -25,7 +29,10 @@ import {
   CompTypeDonutChart,
   FactoryCompStackedChart,
   FactorySpeedChart,
+  MonthlyFlowAndBacklogChart,
+  MonthlyQualityTrendChart,
 } from "./FactoryRecoveryCharts";
+import { CaseNegotiationModal } from "./CaseNegotiationModal";
 
 function formatBaht(n: number): string {
   return `฿${Math.round(n).toLocaleString("th-TH")}`;
@@ -110,6 +117,18 @@ export function FactoryRecoveryClient({
   const [timelineFactory, setTimelineFactory] = useState<string>("all");
   const [timelineSort, setTimelineSort] = useState<TimelineSort>("opened_desc");
   const [timelineLimit, setTimelineLimit] = useState<number>(60);
+  const [trendMode, setTrendMode] = useState<"value" | "speed">("value");
+  const [activeCaseRow, setActiveCaseRow] = useState<RecoveryCaseTimelineRow | null>(null);
+
+  async function refreshCurrentRange() {
+    const res = await fetch(`/api/dashboard/factory-recovery?range=${range}`, {
+      cache: "no-store",
+    });
+    if (res.ok) {
+      const json = (await res.json()) as FactoryRecoveryResponse;
+      setData(json);
+    }
+  }
 
   async function handleRangeChange(next: RecoveryRange) {
     setRange(next);
@@ -756,6 +775,365 @@ export function FactoryRecoveryClient({
           </div>
         </section>
 
+        {/* Row 2.5 (Phase 1 & 2): 3-Stage Timing, MoM Trends, Negotiation Performance & Data Readiness */}
+        <section className="space-y-4">
+          {/* 3-Stage Speed Funnel */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                  <TrendingUp className="h-4 w-4 text-blue-600" />
+                  แยกความเร็ว 3 ช่วง — ดูว่าช้าที่ฝั่งเราหรือฝั่งโรงงาน
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  แบ่งเวลาตั้งแต่เคสเข้าจนได้คืนออกเป็น 3 ขั้นตอน เพื่อวัดว่าทีมเราเตรียมส่งเร็วขึ้น และตามจนโรงงานตอบ/คืนเร็วขึ้นไหม
+                </p>
+              </div>
+              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+                รวมทั้งเส้นทาง: เฉลี่ย {formatDays(timing.avg_days)} · มัธยฐาน{" "}
+                {formatDays(timing.median_days)}
+              </span>
+            </div>
+
+            <div className="mt-3.5 grid grid-cols-1 items-stretch gap-3 md:grid-cols-3">
+              {[
+                {
+                  step: "ช่วง 1 · ฝั่งทีมเรา",
+                  title: "งานเข้า → ส่งเคลมโรงงาน",
+                  desc: "ความเร็วในการรวบรวมข้อมูลและส่งเคส",
+                  stat: data.stage_timing.open_to_sent,
+                  tone: "border-blue-200 bg-blue-50/40",
+                  accent: "text-blue-700",
+                },
+                {
+                  step: "ช่วง 2 · การสื่อสาร / ตามงาน",
+                  title: "ส่งเคลม → โรงงานตอบ",
+                  desc: "ความเร็วในการคุยและตามจนโรงงานตัดสินใจ",
+                  stat: data.stage_timing.sent_to_responded,
+                  tone: "border-amber-200 bg-amber-50/40",
+                  accent: "text-amber-700",
+                },
+                {
+                  step: "ช่วง 3 · ปิดจบรับคืน",
+                  title: "โรงงานตอบ → บันทึกได้คืนจริง",
+                  desc: "ความเร็วในการเก็บของ / หักยอดหลังตกลง",
+                  stat: data.stage_timing.responded_to_recovered,
+                  tone: "border-emerald-200 bg-emerald-50/40",
+                  accent: "text-emerald-700",
+                },
+              ].map((s, idx) => (
+                <div
+                  key={s.step}
+                  className={`relative rounded-xl border p-3.5 ${s.tone}`}
+                >
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                    <span>{s.step}</span>
+                    <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] text-slate-500">
+                      {s.stat.sample} เคส
+                    </span>
+                  </div>
+                  <div className="mt-1 text-xs font-bold text-slate-900">{s.title}</div>
+                  <div className="mt-2 flex items-baseline gap-2">
+                    <span className={`text-xl font-bold ${s.accent}`}>
+                      {formatDays(s.stat.avg_days)}
+                    </span>
+                    <span className="text-[11px] text-slate-600">
+                      (มัธยฐาน {formatDays(s.stat.median_days)})
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500">{s.desc}</p>
+                  {idx < 2 && (
+                    <ArrowRight className="pointer-events-none absolute -right-3 top-1/2 hidden h-4 w-4 -translate-y-1/2 text-slate-300 md:block" />
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* MoM Trend Charts (Phase 1) */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            {/* Left: Monthly Flow & Backlog >90d Burn-down */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-6">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">
+                    เทรนด์รายเดือน: งานเข้า vs ได้คืน &amp; ค้าง &gt;90 วัน
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    วัดว่าเราเร่งปิดเคสแซงงานเข้าใหม่ และลดยอดค้างสะสมเกิน 90 วันลงได้จริงไหม
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-slate-600">
+                  <span className="flex items-center gap-1">
+                    <span className="h-2.5 w-2.5 rounded-sm bg-slate-300" />
+                    เข้าใหม่
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2.5 w-2.5 rounded-sm bg-emerald-500" />
+                    ได้คืน
+                  </span>
+                  <span className="flex items-center gap-1 text-rose-700">
+                    <span className="h-0.5 w-3 bg-rose-600" />
+                    ค้าง &gt;90 วัน
+                  </span>
+                </div>
+              </div>
+              <div className="mt-3">
+                <MonthlyFlowAndBacklogChart trends={data.monthly_trends} />
+              </div>
+            </div>
+
+            {/* Right: Monthly Quality (Value Recovery % & High-Value Mix) vs Speed */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-6">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">
+                    เทรนด์คุณภาพการเคลมรายเดือน (MoM)
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {trendMode === "value"
+                      ? "เส้นน้ำเงิน = % มูลค่าได้คืนเทียบต้นทุนของเคสที่ปิด · แท่งม่วง = สัดส่วนของมูลค่าสูง (เครื่อง/หักยอด/คืนเงิน)"
+                      : "เส้นเข้ม = มัธยฐาน (วัน) · แท่งอ่อน = ค่าเฉลี่ย (วัน) ของเคสที่ปิดได้ในแต่ละเดือน"}
+                  </p>
+                </div>
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setTrendMode("value")}
+                    className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                      trendMode === "value"
+                        ? "bg-white text-slate-900 shadow-sm"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    คุ้มค่า (% มูลค่า)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTrendMode("speed")}
+                    className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                      trendMode === "speed"
+                        ? "bg-white text-slate-900 shadow-sm"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    ความเร็ว (วัน)
+                  </button>
+                </div>
+              </div>
+              <div className="mt-3">
+                <MonthlyQualityTrendChart trends={data.monthly_trends} mode={trendMode} />
+              </div>
+            </div>
+          </div>
+
+          {/* Phase 2: Negotiation Effectiveness + Data Readiness & Rejection Reasons */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            {/* Left: Negotiation & Communication Performance */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-7">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                    <MessageSquare className="h-4 w-4 text-teal-600" />
+                    วัดผล “การคุยและต่อรอง” กับโรงงาน (Negotiation &amp; Follow-up)
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    เก็บประวัติทุกครั้งที่ตีกลับ/ต่อรอง และบันทึกการตามงานจากแท็บ &ldquo;ไทม์ไลน์รายเคส&rdquo; ด้านล่าง
+                  </p>
+                </div>
+                <span className="rounded-full bg-teal-50 px-2.5 py-0.5 text-[11px] font-medium text-teal-700">
+                  เก็บประวัติแล้ว {data.negotiation.tracked_cases} เคส
+                </span>
+              </div>
+
+              <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3">
+                  <div className="text-[11px] font-medium text-emerald-800">
+                    มูลค่าที่ได้เพิ่ม (Uplift)
+                  </div>
+                  <div className="mt-1 text-lg font-bold text-emerald-700">
+                    {formatBaht(data.negotiation.negotiation_uplift_amount)}
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-slate-500">
+                    อัปเกรดประเภท {data.negotiation.upgraded_comp_cases} เคส
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-3">
+                  <div className="text-[11px] font-medium text-blue-800">
+                    พลิกเคสปฏิเสธ (Overturn)
+                  </div>
+                  <div className="mt-1 text-lg font-bold text-blue-700">
+                    {data.negotiation.overturn_rate_pct != null
+                      ? `${data.negotiation.overturn_rate_pct.toFixed(1)}%`
+                      : "—"}
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-slate-500">
+                    พลิกได้ {data.negotiation.overturned_cases} /{" "}
+                    {data.negotiation.ever_rejected_cases} เคส
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                  <div className="text-[11px] font-medium text-slate-700">
+                    ผ่านรอบแรก (First-Pass)
+                  </div>
+                  <div className="mt-1 text-lg font-bold text-slate-900">
+                    {data.negotiation.first_pass_rate_pct != null
+                      ? `${data.negotiation.first_pass_rate_pct.toFixed(1)}%`
+                      : "—"}
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-slate-500">
+                    ตีกลับ {data.negotiation.returned_cases} เคส · เฉลี่ย{" "}
+                    {data.negotiation.avg_rounds ?? "—"} รอบ
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-teal-200 bg-teal-50/40 p-3">
+                  <div className="text-[11px] font-medium text-teal-800">
+                    บันทึกการตามงาน
+                  </div>
+                  <div className="mt-1 text-lg font-bold text-teal-700">
+                    {data.negotiation.follow_up_total.toLocaleString("th-TH")}{" "}
+                    <span className="text-xs font-medium">ครั้ง</span>
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-slate-500">
+                    ครอบคลุม {data.negotiation.followed_up_cases} เครื่อง
+                  </div>
+                </div>
+              </div>
+
+              {/* Rejection Reason Breakdown */}
+              <div className="mt-4 border-t border-slate-100 pt-3">
+                <div className="mb-2 flex items-center justify-between text-xs font-semibold text-slate-700">
+                  <span>หมวดเหตุผลที่โรงงานปฏิเสธ (เอาไว้แก้จุดอ่อนตอนคุย)</span>
+                  {data.negotiation.avg_days_with_followup != null && (
+                    <span className="text-[11px] font-normal text-teal-700">
+                      เคสที่บันทึกตาม: เฉลี่ย{" "}
+                      <strong>{formatDays(data.negotiation.avg_days_with_followup)}</strong> vs
+                      ไม่ตาม:{" "}
+                      <strong>{formatDays(data.negotiation.avg_days_without_followup)}</strong>
+                    </span>
+                  )}
+                </div>
+                {data.negotiation.rejection_reasons.length === 0 ? (
+                  <p className="text-[11px] text-slate-400">
+                    ยังไม่มีเคสที่ถูกโรงงานปฏิเสธในช่วงเวลานี้
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {data.negotiation.rejection_reasons.map((item) => {
+                      const pct =
+                        data.negotiation.ever_rejected_cases > 0
+                          ? (item.count * 100) / data.negotiation.ever_rejected_cases
+                          : 0;
+                      return (
+                        <div key={item.tag} className="text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-slate-800">{item.label}</span>
+                            <span className="text-slate-600">
+                              <strong className="text-rose-700">{item.count} เคส</strong>
+                              {item.overturned > 0 && (
+                                <span className="ml-1.5 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                  พลิกได้ {item.overturned}
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                          <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                            <div
+                              className="h-full rounded-full bg-rose-400"
+                              style={{ width: `${Math.min(100, pct)}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Right: Data Readiness Leading Indicator */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-5">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                    <ShieldCheck className="h-4 w-4 text-blue-600" />
+                    ความพร้อมข้อมูลต้นทาง vs อัตราได้คืน
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    เทียบเคสที่ข้อมูลครบ (Serial + จับคู่ PO + รายละเอียดอาการ) กับเคสที่ข้อมูลขาด
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-3.5 space-y-3">
+                {data.data_readiness.map((b) => {
+                  const isGood = b.key === "complete";
+                  return (
+                    <div
+                      key={b.key}
+                      className={`rounded-xl border p-3.5 ${
+                        isGood
+                          ? "border-emerald-200 bg-emerald-50/40"
+                          : "border-amber-200 bg-amber-50/40"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900">{b.label}</span>
+                        <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                          {b.cases.toLocaleString("th-TH")} เครื่อง
+                        </span>
+                      </div>
+                      <div className="mt-2.5 grid grid-cols-3 gap-2 text-xs">
+                        <div>
+                          <div className="text-[10px] text-slate-500">อัตราได้คืน</div>
+                          <div
+                            className={`text-base font-bold ${
+                              isGood ? "text-emerald-700" : "text-amber-700"
+                            }`}
+                          >
+                            {b.recovery_pct.toFixed(1)}%
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500">ได้คืน / ปฏิเสธ</div>
+                          <div className="font-semibold text-slate-800">
+                            {b.recovered_cases} /{" "}
+                            <span className="text-rose-600">{b.rejected_cases}</span>
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500">เวลาเฉลี่ย</div>
+                          <div className="font-semibold text-teal-700">
+                            {formatDays(b.avg_days)}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/80">
+                        <div
+                          className={`h-full rounded-full ${
+                            isGood ? "bg-emerald-500" : "bg-amber-500"
+                          }`}
+                          style={{ width: `${Math.min(100, b.recovery_pct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+                <strong>ทิป:</strong> กดปุ่ม{" "}
+                <span className="font-semibold text-teal-700">&ldquo;คุย / ตามงาน&rdquo;</span>{" "}
+                ในแท็บไทม์ไลน์รายเคส เพื่อบันทึกทุกครั้งที่ทัก WeChat/Email หรือตั้งเป้าสิ่งที่ขอ
+                ระบบจะคำนวณ <strong>Uplift</strong> และ <strong>Overturn Rate</strong> ให้ทันที
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* Row 3: "ได้คืนเป็นอะไรบ้าง" + Top 10 Factory Stacked Bar */}
         <section className="grid grid-cols-1 gap-4 lg:grid-cols-12">
           {/* Left: Breakdown of what we received back */}
@@ -996,6 +1374,7 @@ export function FactoryRecoveryClient({
                         [factory.factory_id]: tab,
                       }))
                     }
+                    onOpenCase={(row) => setActiveCaseRow(row)}
                   />
                 ))
               )}
@@ -1039,6 +1418,7 @@ export function FactoryRecoveryClient({
               <TimelineTable
                 rows={filteredTimeline.slice(0, timelineLimit)}
                 showFactory={true}
+                onOpenCase={(row) => setActiveCaseRow(row)}
               />
 
               {filteredTimeline.length > timelineLimit && (
@@ -1143,6 +1523,14 @@ export function FactoryRecoveryClient({
           )}
         </section>
       </main>
+
+      {activeCaseRow && (
+        <CaseNegotiationModal
+          row={activeCaseRow}
+          onClose={() => setActiveCaseRow(null)}
+          onUpdated={() => void refreshCurrentRange()}
+        />
+      )}
     </div>
   );
 }
@@ -1150,13 +1538,15 @@ export function FactoryRecoveryClient({
 function TimelineTable({
   rows,
   showFactory,
+  onOpenCase,
 }: {
   rows: RecoveryCaseTimelineRow[];
   showFactory: boolean;
+  onOpenCase: (row: RecoveryCaseTimelineRow) => void;
 }) {
   return (
     <div className="overflow-x-auto">
-      <table className="w-full min-w-[820px] text-left text-xs">
+      <table className="w-full min-w-[920px] text-left text-xs">
         <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
           <tr>
             <th className="px-3.5 py-2.5">เลขเคส</th>
@@ -1167,12 +1557,13 @@ function TimelineTable({
             <th className="px-3.5 py-2.5">วันได้คืน</th>
             <th className="px-3.5 py-2.5 text-right">ใช้เวลา / ค้าง</th>
             <th className="px-3.5 py-2.5">ที่ได้คืน / ยอด</th>
+            <th className="px-3.5 py-2.5 text-right">การคุย / ตามงาน</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-slate-100">
           {rows.length === 0 ? (
             <tr>
-              <td colSpan={showFactory ? 8 : 7} className="p-8 text-center text-slate-400">
+              <td colSpan={showFactory ? 9 : 8} className="p-8 text-center text-slate-400">
                 ไม่พบรายการเคสที่ตรงกับตัวกรอง
               </td>
             </tr>
@@ -1180,7 +1571,7 @@ function TimelineTable({
             rows.map((r) => (
               <tr key={r.task_id} className="hover:bg-slate-50/70">
                 <td className="whitespace-nowrap px-3.5 py-2">
-                  <div className="flex items-center gap-1.5 font-mono font-semibold text-slate-900">
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono font-semibold text-slate-900">
                     <span>{r.task_number || r.task_id.slice(0, 10)}</span>
                     {r.repeat_count > 1 && (
                       <span
@@ -1190,7 +1581,22 @@ function TimelineTable({
                         ซ้ำ {r.repeat_count}×
                       </span>
                     )}
+                    {r.was_overturned && (
+                      <span className="rounded bg-blue-100 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-blue-800">
+                        พลิกอนุมัติ
+                      </span>
+                    )}
+                    {r.round_count > 1 && (
+                      <span className="rounded bg-violet-100 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-violet-800">
+                        {r.round_count} รอบ
+                      </span>
+                    )}
                   </div>
+                  {r.handled_by && (
+                    <div className="mt-0.5 text-[10px] text-slate-400">
+                      ผู้ดูแล: {r.handled_by}
+                    </div>
+                  )}
                 </td>
                 {showFactory && (
                   <td className="max-w-[190px] truncate px-3.5 py-2 font-medium text-slate-800">
@@ -1301,8 +1707,36 @@ function TimelineTable({
                   ) : (
                     <span className="text-[11px] text-slate-400">
                       ต้นทุน {formatBaht(r.unit_cost)}
+                      {r.requested_amount != null && (
+                        <span className="block text-[10px] text-blue-600">
+                          เป้าขอ {formatBaht(r.requested_amount)}
+                        </span>
+                      )}
                     </span>
                   )}
+                  {r.uplift_amount != null && r.uplift_amount > 0 && (
+                    <div className="mt-0.5 text-[10px] font-semibold text-emerald-700">
+                      ต่อรองเพิ่ม +{formatBaht(r.uplift_amount)}
+                    </div>
+                  )}
+                </td>
+                <td className="whitespace-nowrap px-3.5 py-2 text-right">
+                  <button
+                    type="button"
+                    onClick={() => onOpenCase(r)}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                      r.follow_up_count > 0 || r.was_returned
+                        ? "border-teal-200 bg-teal-50 text-teal-800 hover:bg-teal-100"
+                        : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50"
+                    }`}
+                  >
+                    <MessageSquare className="h-3 w-3" />
+                    <span>
+                      {r.follow_up_count > 0
+                        ? `ตาม ${r.follow_up_count}×`
+                        : "คุย / ตามงาน"}
+                    </span>
+                  </button>
                 </td>
               </tr>
             ))
@@ -1320,6 +1754,7 @@ function FactoryAccordionRow({
   onToggle,
   activeSubTab,
   onChangeSubTab,
+  onOpenCase,
 }: {
   factory: FactoryRecoveryRow;
   factoryTimeline: RecoveryCaseTimelineRow[];
@@ -1327,6 +1762,7 @@ function FactoryAccordionRow({
   onToggle: () => void;
   activeSubTab: "models" | "timeline" | "batches";
   onChangeSubTab: (tab: "models" | "timeline" | "batches") => void;
+  onOpenCase: (row: RecoveryCaseTimelineRow) => void;
 }) {
   const activeTypes = COMP_TYPE_ORDER.filter(
     (ct) => factory.by_type[ct].amount > 0 || factory.by_type[ct].cases > 0
@@ -1582,7 +2018,11 @@ function FactoryAccordionRow({
 
           {activeSubTab === "timeline" && (
             <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
-              <TimelineTable rows={factoryTimeline.slice(0, 100)} showFactory={false} />
+              <TimelineTable
+                rows={factoryTimeline.slice(0, 100)}
+                showFactory={false}
+                onOpenCase={onOpenCase}
+              />
               {factoryTimeline.length > 100 && (
                 <div className="border-t border-slate-100 px-3 py-2 text-center text-[11px] text-slate-500">
                   แสดง 100 รายการล่าสุดของโรงงานนี้ (ดูครบทั้งหมด {factoryTimeline.length} เครื่องได้ที่แท็บ &ldquo;ไทม์ไลน์รายเคส&rdquo; ด้านบน)

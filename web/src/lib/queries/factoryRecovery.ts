@@ -5,18 +5,29 @@ import { canonicalSku } from "../sync/poMatch";
 import { groupByPhysicalUnit } from "../unitDedup";
 import { ensureClaimCompTables } from "./claimCompensations";
 import { listPortalFactories, matchFactoryId } from "./factoryPortalDecisions";
+import {
+  classifyRejectionReason,
+  compTypeRank,
+  loadAllNegotiationData,
+} from "./factoryNegotiation";
 import { confirmedSkuFactories } from "./skuFactoryMap";
 import type { CompType } from "@/types/dashboard";
 import {
   COMP_TYPE_ORDER,
   type CompTypeBreakdownItem,
+  type DataReadinessBucket,
   type FactoryRecoveryResponse,
   type FactoryRecoveryRow,
+  type MonthlyRecoveryTrend,
+  type NegotiationPerformanceStats,
   type RecoveryBatchItem,
   type RecoveryCaseTimelineRow,
   type RecoveryModelRow,
   type RecoveryRange,
+  type RecoveryStageTiming,
   type RecoveryTimingStats,
+  type RejectionReasonTag,
+  type StageTimingItem,
   type WaitingAgingBuckets,
 } from "@/types/factoryRecovery";
 
@@ -36,6 +47,41 @@ function daysBetweenYmd(fromYmd: string | null | undefined, toYmd: string | null
   if (Number.isNaN(a) || Number.isNaN(b)) return null;
   return Math.max(0, Math.round((b - a) / 86_400_000));
 }
+
+function daysBetweenStrict(fromYmd: string | null | undefined, toYmd: string | null | undefined): number | null {
+  if (!fromYmd || !toYmd) return null;
+  if (!/^\d{4}-\d{2}-\d{2}/.test(fromYmd) || !/^\d{4}-\d{2}-\d{2}/.test(toYmd)) return null;
+  const a = Date.parse(`${fromYmd.slice(0, 10)}T00:00:00Z`);
+  const b = Date.parse(`${toYmd.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(a) || Number.isNaN(b) || b < a) return null;
+  return Math.round((b - a) / 86_400_000);
+}
+
+function monthEndYmd(ym: string): string {
+  const [yStr, mStr] = ym.split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (!y || !m) return `${ym}-28`;
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return `${ym}-${String(lastDay).padStart(2, "0")}`;
+}
+
+function summarizeStage(values: number[]): StageTimingItem {
+  const s = summarizeNumbers(values);
+  return {
+    sample: values.length,
+    avg_days: s.avg,
+    median_days: s.median,
+  };
+}
+
+const REASON_TAG_LABELS: Record<RejectionReasonTag, string> = {
+  evidence_missing: "หลักฐาน / วิดีโอ / Serial ไม่พอ",
+  out_of_warranty: "โรงงานอ้างหมดประกัน",
+  user_error: "ลูกค้าใช้งานผิดวิธี / เสียหายภายนอก",
+  disputed_defect: "โรงงานไม่ยอมรับอาการเสีย",
+  other: "เหตุผลอื่นๆ / ไม่ระบุ",
+};
 
 function summarizeNumbers(values: number[]): {
   avg: number | null;
@@ -156,11 +202,18 @@ export async function getFactoryRecovery(
   const todayYmd = bangkokDate();
   const fromYmd = rangeStartYmd(range);
 
-  const [portals, confirmedSkus, latestSkuPoRes, batchesRes, batchTasksRes, requestedRes] =
-    await Promise.all([
-      listPortalFactories(),
-      confirmedSkuFactories(),
-      db.execute(`
+  const [
+    portals,
+    confirmedSkus,
+    latestSkuPoRes,
+    batchesRes,
+    batchTasksRes,
+    requestedRes,
+    negotiationData,
+  ] = await Promise.all([
+    listPortalFactories(),
+    confirmedSkuFactories(),
+    db.execute(`
         SELECT sku, supplier_name, product_name, unit_cost FROM (
           SELECT
             TRIM(l.sku) AS sku,
@@ -175,12 +228,12 @@ export async function getFactoryRecovery(
         )
         WHERE rn = 1
       `),
-      db.execute(`
+    db.execute(`
         SELECT id, TRIM(sku) AS sku, comp_type, COALESCE(amount, 0) AS amount, note, created_at
         FROM claim_comp_batches
         ORDER BY created_at DESC, id DESC
       `),
-      db.execute(`
+    db.execute(`
         SELECT
           bt.batch_id,
           bt.task_id,
@@ -201,7 +254,7 @@ export async function getFactoryRecovery(
         LEFT JOIN po_case_matches m ON m.task_id = bt.task_id
         LEFT JOIN factory_portal_decisions d ON d.task_id = bt.task_id
       `),
-      db.execute(`
+    db.execute(`
         WITH requested AS (
           SELECT task_id FROM factory_submissions
           UNION
@@ -215,17 +268,21 @@ export async function getFactoryRecovery(
           COALESCE(t.status, '') AS task_status,
           COALESCE(TRIM(td.sku), TRIM(d.sku), TRIM(m.sku), '') AS sku,
           COALESCE(TRIM(td.product_model), '') AS product_model,
+          TRIM(COALESCE(td.issue_description, '')) AS issue_description,
+          TRIM(COALESCE(td.issue_group, '')) AS issue_group,
           TRIM(COALESCE(td.warranty_id, '')) AS warranty_id,
           TRIM(COALESCE(td.customer_guid, '')) AS customer_guid,
           TRIM(COALESCE(td.warranty_serial, '')) AS warranty_serial,
           TRIM(COALESCE(td.product_serial, '')) AS product_serial,
           COALESCE(m.supplier_name, '') AS supplier_name,
+          m.po_id AS match_po_id,
           m.unit_cost AS match_unit_cost,
           d.factory_id AS decision_factory_id,
           d.decision,
           d.status AS decision_status,
           d.comp_type AS decision_comp_type,
           d.amount AS decision_amount,
+          d.reason AS decision_reason,
           date(datetime(t.timestamp / 1000, 'unixepoch', '+7 hours')) AS opened_on,
           substr(COALESCE(fs.sent_at, ''), 1, 10) AS sent_on,
           substr(COALESCE(d.submitted_at, ''), 1, 10) AS responded_on,
@@ -237,7 +294,8 @@ export async function getFactoryRecovery(
         LEFT JOIN factory_submissions fs ON fs.task_id = r.task_id
         LEFT JOIN factory_portal_decisions d ON d.task_id = r.task_id
       `),
-    ]);
+    loadAllNegotiationData(),
+  ]);
 
   // Factory lookup helpers
   const factoryNameById = new Map<string, string>();
@@ -576,11 +634,15 @@ export async function getFactoryRecovery(
     compDate: string;
     compAmount: number;
     compTypes: CompType[];
+    compAmountByType: Record<CompType, number>;
     refDate: string;
     warrantyId: string | null;
     customerGuid: string | null;
     warrantySerial: string | null;
     productSerial: string | null;
+    hasMatchedPo: boolean;
+    hasIssueText: boolean;
+    rejectionReason: string | null;
   };
   const STATE_RANK: Record<ReqItem["state"], number> = {
     recovered: 4,
@@ -625,6 +687,25 @@ export async function getFactoryRecovery(
     else if (decision === "rejected" || decStatus === "rejected") state = "rejected";
     else if (decStatus === "proposed") state = "proposed";
 
+    const compAmountByType: Record<CompType, number> = {
+      replacement: 0,
+      spare_parts: 0,
+      deduce: 0,
+      cost_refund: 0,
+    };
+    if (compInfo) {
+      for (const [ct, amt] of compInfo.by_type) {
+        compAmountByType[ct] += amt;
+      }
+    }
+
+    const issueDesc = String(r.issue_description ?? "").trim();
+    const issueGroup = String(r.issue_group ?? "").trim();
+    const rejectionReason =
+      r.decision_reason != null && String(r.decision_reason).trim()
+        ? String(r.decision_reason).trim()
+        : null;
+
     reqItems.push({
       id: taskId,
       taskNumber: String(r.task_number ?? ""),
@@ -640,11 +721,15 @@ export async function getFactoryRecovery(
       compDate,
       compAmount: compInfo?.total_amount ?? 0,
       compTypes: compInfo ? [...compInfo.by_type.keys()] : [],
+      compAmountByType,
       refDate,
       warrantyId: String(r.warranty_id ?? "") || null,
       customerGuid: String(r.customer_guid ?? "") || null,
       warrantySerial: String(r.warranty_serial ?? "") || null,
       productSerial: String(r.product_serial ?? "") || null,
+      hasMatchedPo: r.match_po_id != null && Number(r.match_po_id) > 0,
+      hasIssueText: Boolean(issueDesc || issueGroup),
+      rejectionReason,
     });
   }
 
@@ -658,6 +743,70 @@ export async function getFactoryRecovery(
     }
     return acc;
   };
+
+  // Phase 1 & 2 accumulators
+  const stageOpenToSent: number[] = [];
+  const stageSentToResponded: number[] = [];
+  const stageRespondedToRecovered: number[] = [];
+
+  type MonthAcc = {
+    requested: number;
+    recovered: number;
+    rejected: number;
+    recoveredAmount: number;
+    recoveredCostBasis: number;
+    highValueAmount: number;
+    recoveryDays: number[];
+  };
+  const monthMap = new Map<string, MonthAcc>();
+  const ensureMonth = (ym: string): MonthAcc => {
+    let m = monthMap.get(ym);
+    if (!m) {
+      m = {
+        requested: 0,
+        recovered: 0,
+        rejected: 0,
+        recoveredAmount: 0,
+        recoveredCostBasis: 0,
+        highValueAmount: 0,
+        recoveryDays: [],
+      };
+      monthMap.set(ym, m);
+    }
+    return m;
+  };
+
+  // Track unit lifecycle windows for historical open_over_90d calculation
+  const unitLifecycles: { openedOn: string; closedOn: string | null }[] = [];
+
+  // Data readiness accumulator
+  type ReadinessAcc = {
+    cases: number;
+    recovered: number;
+    rejected: number;
+    days: number[];
+  };
+  const readinessAcc: Record<"complete" | "incomplete", ReadinessAcc> = {
+    complete: { cases: 0, recovered: 0, rejected: 0, days: [] },
+    incomplete: { cases: 0, recovered: 0, rejected: 0, days: [] },
+  };
+
+  // Negotiation performance accumulators
+  let trackedCases = 0;
+  let returnedCases = 0;
+  let everRejectedCases = 0;
+  let overturnedCases = 0;
+  let upgradedCompCases = 0;
+  let negotiationUpliftAmount = 0;
+  let firstPassCases = 0;
+  let decidedCasesCount = 0;
+  const roundsList: number[] = [];
+  let followUpTotal = 0;
+  let followedUpCases = 0;
+  const daysWithFollowup: number[] = [];
+  const daysWithoutFollowup: number[] = [];
+  const reasonMap = new Map<RejectionReasonTag, { count: number; overturned: number }>();
+
   const timeline: RecoveryCaseTimelineRow[] = [];
 
   for (const unitGroup of groupByPhysicalUnit(reqItems)) {
@@ -703,6 +852,15 @@ export async function getFactoryRecovery(
     const daysFromResponded =
       rep.state === "recovered" ? daysBetweenYmd(respondedOn, recoveredOn) : null;
 
+    const daysOpenToSent = daysBetweenStrict(openedOn, sentOn);
+    const daysSentToResponded = daysBetweenStrict(sentOn, respondedOn);
+    const daysRespondedToRecovered =
+      rep.state === "recovered" ? daysBetweenStrict(respondedOn, recoveredOn) : null;
+
+    if (daysOpenToSent != null) stageOpenToSent.push(daysOpenToSent);
+    if (daysSentToResponded != null) stageSentToResponded.push(daysSentToResponded);
+    if (daysRespondedToRecovered != null) stageRespondedToRecovered.push(daysRespondedToRecovered);
+
     if (rep.state === "recovered") {
       fb.recovered_cases += 1;
       mb.recovered_cases += 1;
@@ -745,6 +903,153 @@ export async function getFactoryRecovery(
     const unitCompTypes = [
       ...new Set(unitGroup.flatMap((x) => x.compTypes)),
     ] as CompType[];
+    const unitHighValueAmount = round2(
+      unitGroup.reduce(
+        (sum, x) =>
+          sum +
+          x.compAmountByType.replacement +
+          x.compAmountByType.deduce +
+          x.compAmountByType.cost_refund,
+        0
+      )
+    );
+
+    // Monthly trend aggregation
+    if (openedOn && /^\d{4}-\d{2}/.test(openedOn)) {
+      ensureMonth(openedOn.slice(0, 7)).requested += 1;
+      unitLifecycles.push({
+        openedOn,
+        closedOn:
+          rep.state === "recovered"
+            ? recoveredOn
+            : rep.state === "rejected"
+              ? respondedOn || openedOn
+              : null,
+      });
+    }
+    if (rep.state === "recovered" && recoveredOn && /^\d{4}-\d{2}/.test(recoveredOn)) {
+      const m = ensureMonth(recoveredOn.slice(0, 7));
+      m.recovered += 1;
+      m.recoveredAmount += unitCompAmount;
+      m.recoveredCostBasis += rep.unitCost;
+      m.highValueAmount += unitHighValueAmount;
+      if (daysToRecover != null) m.recoveryDays.push(daysToRecover);
+    } else if (rep.state === "rejected") {
+      const rejDate = respondedOn || openedOn;
+      if (rejDate && /^\d{4}-\d{2}/.test(rejDate)) {
+        ensureMonth(rejDate.slice(0, 7)).rejected += 1;
+      }
+    }
+
+    // Data readiness (serial >= 5 chars + PO matched + symptom text)
+    const hasSerial = unitGroup.some((x) => {
+      const s = (x.warrantySerial || x.productSerial || "").replace(/[^A-Za-z0-9]/g, "");
+      return s.length >= 5;
+    });
+    const hasMatchedPo = unitGroup.some((x) => x.hasMatchedPo);
+    const hasIssueText = unitGroup.some((x) => x.hasIssueText);
+    const hasCompleteData = hasSerial && hasMatchedPo && hasIssueText;
+    const rBucket = readinessAcc[hasCompleteData ? "complete" : "incomplete"];
+    rBucket.cases += 1;
+    if (rep.state === "recovered") {
+      rBucket.recovered += 1;
+      if (daysToRecover != null) rBucket.days.push(daysToRecover);
+    } else if (rep.state === "rejected") {
+      rBucket.rejected += 1;
+    }
+
+    // Negotiation history, follow-ups, and claim target across all tasks in this unit group
+    const unitHistory = unitGroup
+      .flatMap((x) => negotiationData.historyByTask.get(x.id) ?? [])
+      .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id);
+    const unitFollowUps = unitGroup
+      .flatMap((x) => negotiationData.followUpsByTask.get(x.id) ?? [])
+      .sort((a, b) => a.followed_up_at.localeCompare(b.followed_up_at) || a.id - b.id);
+    const unitRequest =
+      negotiationData.requestByTask.get(rep.id) ??
+      unitGroup.map((x) => negotiationData.requestByTask.get(x.id)).find(Boolean) ??
+      null;
+
+    const factoryOffers = unitHistory.filter((h) => h.actor === "factory");
+    const roundCount = factoryOffers.reduce((mx, h) => Math.max(mx, h.round_no), 0);
+    const wasReturned = unitHistory.some((h) => h.action === "returned");
+    const everRejected =
+      rep.state === "rejected" ||
+      factoryOffers.some((h) => h.decision === "rejected" || h.action === "rejected");
+    const wasOverturned =
+      everRejected && (rep.state === "recovered" || rep.state === "proposed");
+
+    const firstOffer = factoryOffers[0] ?? null;
+    const initialOfferAmount =
+      firstOffer && firstOffer.decision === "approved" && firstOffer.amount != null
+        ? round2(firstOffer.amount)
+        : firstOffer && firstOffer.decision === "rejected"
+          ? 0
+          : null;
+
+    let upliftAmount: number | null = null;
+    if (
+      (wasReturned || factoryOffers.length >= 2) &&
+      initialOfferAmount != null &&
+      rep.state === "recovered"
+    ) {
+      upliftAmount = round2(unitCompAmount - initialOfferAmount);
+      if (upliftAmount > 0) negotiationUpliftAmount += upliftAmount;
+    }
+
+    if (firstOffer && rep.state === "recovered" && (wasReturned || factoryOffers.length >= 2)) {
+      const firstRank = compTypeRank(firstOffer.comp_type);
+      const bestFinalRank = unitCompTypes.reduce(
+        (mx, ct) => Math.max(mx, compTypeRank(ct)),
+        0
+      );
+      if (firstRank > 0 && bestFinalRank > firstRank) {
+        upgradedCompCases += 1;
+      }
+    }
+
+    if (unitHistory.length > 0) {
+      trackedCases += 1;
+      if (wasReturned) returnedCases += 1;
+      if (roundCount > 0) {
+        decidedCasesCount += 1;
+        roundsList.push(roundCount);
+        if (!wasReturned && rep.state === "recovered") firstPassCases += 1;
+      }
+    }
+    if (everRejected) {
+      everRejectedCases += 1;
+      if (wasOverturned) overturnedCases += 1;
+      const latestRejEntry = [...unitHistory]
+        .reverse()
+        .find((h) => h.decision === "rejected" || h.action === "rejected" || h.reason_tag);
+      const reasonText =
+        latestRejEntry?.reason ??
+        unitGroup.map((x) => x.rejectionReason).find(Boolean) ??
+        null;
+      const tag = classifyRejectionReason(reasonText, latestRejEntry?.reason_tag);
+      const rm = reasonMap.get(tag) ?? { count: 0, overturned: 0 };
+      rm.count += 1;
+      if (wasOverturned) rm.overturned += 1;
+      reasonMap.set(tag, rm);
+    }
+
+    const followUpCount = unitFollowUps.length;
+    const lastFollowedUpAt =
+      followUpCount > 0 ? unitFollowUps[followUpCount - 1].followed_up_at : null;
+    if (followUpCount > 0) {
+      followUpTotal += followUpCount;
+      followedUpCases += 1;
+      if (daysToRecover != null) daysWithFollowup.push(daysToRecover);
+    } else if (daysToRecover != null) {
+      daysWithoutFollowup.push(daysToRecover);
+    }
+
+    const rejectionReason =
+      unitGroup.map((x) => x.rejectionReason).find(Boolean) ??
+      [...unitHistory].reverse().find((h) => h.reason)?.reason ??
+      null;
+
     const relatedTaskNumbers = unitGroup
       .filter((x) => x.id !== rep.id)
       .sort((a, b) => a.openedOn.localeCompare(b.openedOn) || a.taskNumber.localeCompare(b.taskNumber))
@@ -769,9 +1074,23 @@ export async function getFactoryRecovery(
       days_waiting: daysWaiting,
       days_from_sent: daysFromSent,
       days_from_responded: daysFromResponded,
+      days_open_to_sent: daysOpenToSent,
+      days_sent_to_responded: daysSentToResponded,
       comp_types: unitCompTypes,
       recovered_amount: unitCompAmount,
       unit_cost: round2(rep.unitCost),
+      round_count: roundCount,
+      was_returned: wasReturned,
+      was_overturned: wasOverturned,
+      initial_offer_amount: initialOfferAmount,
+      uplift_amount: upliftAmount,
+      follow_up_count: followUpCount,
+      last_followed_up_at: lastFollowedUpAt,
+      requested_comp_type: unitRequest?.requested_comp_type ?? null,
+      requested_amount: unitRequest?.requested_amount ?? null,
+      handled_by: unitRequest?.handled_by ?? null,
+      rejection_reason: rejectionReason,
+      has_complete_data: hasCompleteData,
     });
   }
 
@@ -907,6 +1226,115 @@ export async function getFactoryRecovery(
     };
   });
 
+  // Finalize 3-stage timing
+  const stageTiming: RecoveryStageTiming = {
+    open_to_sent: summarizeStage(stageOpenToSent),
+    sent_to_responded: summarizeStage(stageSentToResponded),
+    responded_to_recovered: summarizeStage(stageRespondedToRecovered),
+  };
+
+  // Finalize monthly trends (chronological, capped to latest 14 active months for crisp charts)
+  const currentYm = todayYmd.slice(0, 7);
+  const sortedMonths = [...monthMap.keys()]
+    .filter((ym) => ym <= currentYm)
+    .sort()
+    .slice(-14);
+
+  const monthlyTrends: MonthlyRecoveryTrend[] = sortedMonths.map((ym) => {
+    const m = monthMap.get(ym)!;
+    const asOfEnd = ym === currentYm ? todayYmd : monthEndYmd(ym);
+    let openOver90d = 0;
+    for (const u of unitLifecycles) {
+      if (u.openedOn > asOfEnd) continue;
+      if (u.closedOn && u.closedOn <= asOfEnd) continue;
+      const age = daysBetweenYmd(u.openedOn, asOfEnd);
+      if (age != null && age > 90) openOver90d += 1;
+    }
+    const daySummary = summarizeNumbers(m.recoveryDays);
+    const decided = m.recovered + m.rejected;
+    return {
+      month: ym,
+      requested_cases: m.requested,
+      recovered_cases: m.recovered,
+      rejected_cases: m.rejected,
+      net_flow: m.recovered - m.requested,
+      recovered_amount: round2(m.recoveredAmount),
+      recovered_cost_basis: round2(m.recoveredCostBasis),
+      value_recovery_pct:
+        m.recoveredCostBasis > 0
+          ? round1((m.recoveredAmount * 100) / m.recoveredCostBasis)
+          : null,
+      high_value_mix_pct:
+        m.recoveredAmount > 0
+          ? round1((m.highValueAmount * 100) / m.recoveredAmount)
+          : null,
+      approval_rate_pct:
+        decided > 0 ? round1((m.recovered * 100) / decided) : null,
+      avg_days_to_recover: daySummary.avg,
+      median_days_to_recover: daySummary.median,
+      open_over_90d: openOver90d,
+    };
+  });
+
+  // Finalize negotiation performance
+  const reasonOrder: RejectionReasonTag[] = [
+    "evidence_missing",
+    "out_of_warranty",
+    "user_error",
+    "disputed_defect",
+    "other",
+  ];
+  const rejectionReasons = reasonOrder
+    .map((tag) => {
+      const hit = reasonMap.get(tag);
+      return {
+        tag,
+        label: REASON_TAG_LABELS[tag],
+        count: hit?.count ?? 0,
+        overturned: hit?.overturned ?? 0,
+      };
+    })
+    .filter((item) => item.count > 0)
+    .sort((a, b) => b.count - a.count);
+
+  const negotiation: NegotiationPerformanceStats = {
+    tracked_cases: trackedCases,
+    returned_cases: returnedCases,
+    ever_rejected_cases: everRejectedCases,
+    overturned_cases: overturnedCases,
+    overturn_rate_pct:
+      everRejectedCases > 0 ? round1((overturnedCases * 100) / everRejectedCases) : null,
+    upgraded_comp_cases: upgradedCompCases,
+    negotiation_uplift_amount: round2(negotiationUpliftAmount),
+    first_pass_rate_pct:
+      decidedCasesCount > 0 ? round1((firstPassCases * 100) / decidedCasesCount) : null,
+    avg_rounds: summarizeNumbers(roundsList).avg,
+    follow_up_total: followUpTotal,
+    followed_up_cases: followedUpCases,
+    avg_days_with_followup: summarizeNumbers(daysWithFollowup).avg,
+    avg_days_without_followup: summarizeNumbers(daysWithoutFollowup).avg,
+    rejection_reasons: rejectionReasons,
+  };
+
+  // Finalize data readiness comparison
+  const dataReadiness: DataReadinessBucket[] = (["complete", "incomplete"] as const).map(
+    (key) => {
+      const b = readinessAcc[key];
+      return {
+        key,
+        label:
+          key === "complete"
+            ? "ข้อมูลครบ (มี Serial + จับคู่ PO + อาการเสีย)"
+            : "ข้อมูลยังไม่ครบ (ขาด Serial / PO / รายละเอียด)",
+        cases: b.cases,
+        recovered_cases: b.recovered,
+        rejected_cases: b.rejected,
+        recovery_pct: b.cases > 0 ? round1((b.recovered * 100) / b.cases) : 0,
+        avg_days: summarizeNumbers(b.days).avg,
+      };
+    }
+  );
+
   return {
     range,
     as_of_date: todayYmd,
@@ -923,6 +1351,10 @@ export async function getFactoryRecovery(
       batch_count: totalBatches,
     },
     timing: finalizeTiming(globalTimingAcc),
+    stage_timing: stageTiming,
+    monthly_trends: monthlyTrends,
+    negotiation,
+    data_readiness: dataReadiness,
     by_type: byType,
     factories,
     timeline,

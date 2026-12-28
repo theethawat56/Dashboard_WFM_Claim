@@ -573,5 +573,40 @@ export async function submitDecision(input: {
       now,
     ],
   });
+
+  // Append immutable history entry so negotiation rounds, uplift, and overturns are never lost
+  try {
+    const db = getDb();
+    const prev = await db.execute({
+      sql: `SELECT COALESCE(MAX(round_no), 0) AS max_round, COUNT(*) AS cnt
+            FROM factory_decision_history
+            WHERE task_id = ?`,
+      args: [current.id],
+    });
+    const prevRow = prev.rows[0] as Record<string, unknown> | undefined;
+    const roundNo = Number(prevRow?.cnt ?? 0) === 0 ? 1 : Number(prevRow?.max_round ?? 0) + 1;
+    await db.execute({
+      sql: `INSERT INTO factory_decision_history (
+              task_id, task_number, factory_id, round_no, actor, action,
+              decision, comp_type, amount, note, reason, reason_tag, created_at
+            ) VALUES (?, ?, ?, ?, 'factory', ?, ?, ?, ?, ?, ?, NULL, ?)`,
+      args: [
+        current.id,
+        current.taskNumber,
+        input.factoryId,
+        roundNo,
+        status,
+        input.decision,
+        input.compType,
+        input.amount,
+        input.note,
+        input.reason,
+        now,
+      ],
+    });
+  } catch (err) {
+    console.error("[factory-portal] failed to append decision history", err);
+  }
+
   return { ok: true, taskNumber: current.taskNumber };
 }

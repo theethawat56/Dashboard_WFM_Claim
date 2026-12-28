@@ -18,14 +18,22 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = (await request.json()) as { taskId?: string; action?: string };
+    const body = (await request.json()) as {
+      taskId?: string;
+      action?: string;
+      note?: string;
+      reasonTag?: string;
+    };
     const taskId = String(body.taskId ?? "").trim();
     if (!taskId) return NextResponse.json({ error: "ไม่พบเลขงาน" }, { status: 400 });
     const result =
       body.action === "confirm"
         ? await confirmFactoryDecision(taskId)
         : body.action === "return"
-          ? await returnFactoryDecision(taskId)
+          ? await returnFactoryDecision(taskId, {
+              note: body.note ?? null,
+              reasonTag: body.reasonTag ?? null,
+            })
           : { ok: false as const, error: "คำสั่งไม่ถูกต้อง" };
     if (!result.ok) return NextResponse.json({ error: result.error }, { status: 400 });
     return NextResponse.json({ ok: true });

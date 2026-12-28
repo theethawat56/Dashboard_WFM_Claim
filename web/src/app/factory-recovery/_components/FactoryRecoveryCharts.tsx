@@ -5,6 +5,8 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
+  ComposedChart,
+  Line,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -17,6 +19,7 @@ import {
   COMP_TYPE_ORDER,
   type CompTypeBreakdownItem,
   type FactoryRecoveryRow,
+  type MonthlyRecoveryTrend,
 } from "@/types/factoryRecovery";
 
 function formatBaht(n: number): string {
@@ -251,6 +254,179 @@ export function FactorySpeedChart({
           <Bar dataKey="avg" fill="#0f766e" radius={[0, 4, 4, 0]} barSize={10} />
           <Bar dataKey="median" fill="#94a3b8" radius={[0, 4, 4, 0]} barSize={10} />
         </BarChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function shortMonthLabel(ym: string): string {
+  const [y, m] = ym.split("-");
+  const names = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
+  const idx = Number(m) - 1;
+  if (idx >= 0 && idx < 12) return `${names[idx]} ${String(y).slice(-2)}`;
+  return ym;
+}
+
+export function MonthlyFlowAndBacklogChart({
+  trends,
+}: {
+  trends: MonthlyRecoveryTrend[];
+}) {
+  if (trends.length === 0) {
+    return (
+      <div className="flex h-[240px] items-center justify-center text-xs text-slate-400">
+        ยังไม่มีข้อมูลรายเดือนในช่วงเวลานี้
+      </div>
+    );
+  }
+
+  const data = trends.map((t) => ({
+    ...t,
+    label: shortMonthLabel(t.month),
+  }));
+
+  return (
+    <div className="h-[250px] w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={data} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+          <XAxis dataKey="label" tick={{ fontSize: 11, fill: "#64748b" }} />
+          <YAxis yAxisId="left" tick={{ fontSize: 11, fill: "#64748b" }} allowDecimals={false} />
+          <YAxis
+            yAxisId="right"
+            orientation="right"
+            tick={{ fontSize: 11, fill: "#e11d48" }}
+            allowDecimals={false}
+          />
+          <Tooltip
+            formatter={(value, name) => {
+              const v = Number(Array.isArray(value) ? value[0] : (value ?? 0));
+              if (name === "requested_cases") return [`${v} เครื่อง`, "งานเข้า / ขอเคลมใหม่"];
+              if (name === "recovered_cases") return [`${v} เครื่อง`, "ได้คืนจริงในเดือนนี้"];
+              if (name === "open_over_90d") return [`${v} เครื่อง`, "ค้างสะสม >90 วัน (สิ้นเดือน)"];
+              return [String(v), String(name)];
+            }}
+            contentStyle={{
+              fontSize: "12px",
+              borderRadius: "10px",
+              borderColor: "#e2e8f0",
+            }}
+          />
+          <Bar
+            yAxisId="left"
+            dataKey="requested_cases"
+            fill="#cbd5e1"
+            radius={[4, 4, 0, 0]}
+            barSize={14}
+          />
+          <Bar
+            yAxisId="left"
+            dataKey="recovered_cases"
+            fill="#10b981"
+            radius={[4, 4, 0, 0]}
+            barSize={14}
+          />
+          <Line
+            yAxisId="right"
+            type="monotone"
+            dataKey="open_over_90d"
+            stroke="#e11d48"
+            strokeWidth={2}
+            dot={{ r: 3, fill: "#e11d48" }}
+          />
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+export function MonthlyQualityTrendChart({
+  trends,
+  mode,
+}: {
+  trends: MonthlyRecoveryTrend[];
+  mode: "value" | "speed";
+}) {
+  const data = trends
+    .filter((t) =>
+      mode === "value"
+        ? t.value_recovery_pct != null || t.high_value_mix_pct != null
+        : t.median_days_to_recover != null || t.avg_days_to_recover != null
+    )
+    .map((t) => ({
+      ...t,
+      label: shortMonthLabel(t.month),
+    }));
+
+  if (data.length === 0) {
+    return (
+      <div className="flex h-[250px] items-center justify-center text-xs text-slate-400">
+        ยังไม่มีเคสที่ปิดได้ในช่วงเวลานี้สำหรับสร้างกราฟเทรนด์
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-[250px] w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={data} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+          <XAxis dataKey="label" tick={{ fontSize: 11, fill: "#64748b" }} />
+          <YAxis
+            tick={{ fontSize: 11, fill: "#64748b" }}
+            tickFormatter={(v) => (mode === "value" ? `${v}%` : `${v} วัน`)}
+          />
+          <Tooltip
+            formatter={(value, name) => {
+              const v = Number(Array.isArray(value) ? value[0] : (value ?? 0));
+              if (name === "value_recovery_pct") return [`${v.toFixed(1)}%`, "อัตราได้คืนเทียบต้นทุน (เคสที่ปิด)"];
+              if (name === "high_value_mix_pct") return [`${v.toFixed(1)}%`, "สัดส่วนของมูลค่าสูง (เครื่อง/หักยอด/คืนเงิน)"];
+              if (name === "avg_days_to_recover") return [`${v.toFixed(1)} วัน`, "ระยะเวลาเฉลี่ย"];
+              if (name === "median_days_to_recover") return [`${v.toFixed(1)} วัน`, "มัธยฐาน"];
+              return [String(v), String(name)];
+            }}
+            contentStyle={{
+              fontSize: "12px",
+              borderRadius: "10px",
+              borderColor: "#e2e8f0",
+            }}
+          />
+          {mode === "value" ? (
+            <>
+              <Bar
+                dataKey="high_value_mix_pct"
+                fill="#ede9fe"
+                stroke="#8b5cf6"
+                radius={[4, 4, 0, 0]}
+                barSize={18}
+              />
+              <Line
+                type="monotone"
+                dataKey="value_recovery_pct"
+                stroke="#2563eb"
+                strokeWidth={2.5}
+                dot={{ r: 3.5, fill: "#2563eb" }}
+              />
+            </>
+          ) : (
+            <>
+              <Bar
+                dataKey="avg_days_to_recover"
+                fill="#ccfbf1"
+                stroke="#0f766e"
+                radius={[4, 4, 0, 0]}
+                barSize={18}
+              />
+              <Line
+                type="monotone"
+                dataKey="median_days_to_recover"
+                stroke="#0f766e"
+                strokeWidth={2.5}
+                dot={{ r: 3.5, fill: "#0f766e" }}
+              />
+            </>
+          )}
+        </ComposedChart>
       </ResponsiveContainer>
     </div>
   );
