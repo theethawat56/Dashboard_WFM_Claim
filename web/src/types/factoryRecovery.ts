@@ -36,6 +36,53 @@ export interface RecoveryModelRow {
   by_type: Record<CompType, { cases: number; amount: number }>;
 }
 
+export interface WaitingAgingBuckets {
+  d0_30: number;
+  d31_60: number;
+  d61_90: number;
+  d90_plus: number;
+}
+
+export interface RecoveryTimingStats {
+  recovered_sample: number;
+  avg_days: number | null;
+  median_days: number | null;
+  min_days: number | null;
+  max_days: number | null;
+  sent_sample: number;
+  avg_days_from_sent: number | null;
+  responded_sample: number;
+  avg_days_from_responded: number | null;
+  waiting_sample: number;
+  avg_waiting_days: number | null;
+  median_waiting_days: number | null;
+  max_waiting_days: number | null;
+  aging: WaitingAgingBuckets;
+}
+
+export interface RecoveryCaseTimelineRow {
+  task_id: string;
+  task_number: string;
+  repeat_count: number;
+  related_task_numbers: string[];
+  factory_id: string;
+  factory_name: string;
+  sku: string;
+  product_name: string;
+  status: "recovered" | "proposed" | "waiting" | "rejected";
+  opened_on: string | null;
+  sent_on: string | null;
+  responded_on: string | null;
+  recovered_on: string | null;
+  days_to_recover: number | null;
+  days_waiting: number | null;
+  days_from_sent: number | null;
+  days_from_responded: number | null;
+  comp_types: CompType[];
+  recovered_amount: number;
+  unit_cost: number;
+}
+
 export interface FactoryRecoveryRow {
   factory_id: string;
   factory_name: string;
@@ -48,6 +95,7 @@ export interface FactoryRecoveryRow {
   recovered_amount: number;
   recovery_case_pct: number;
   recovery_value_pct: number;
+  timing: RecoveryTimingStats;
   by_type: Record<CompType, { cases: number; batches: number; amount: number }>;
   models: RecoveryModelRow[];
   batches: RecoveryBatchItem[];
@@ -55,6 +103,7 @@ export interface FactoryRecoveryRow {
 
 export interface FactoryRecoveryResponse {
   range: RecoveryRange;
+  as_of_date: string;
   totals: {
     requested_cases: number;
     requested_value: number;
@@ -67,8 +116,10 @@ export interface FactoryRecoveryResponse {
     recovery_value_pct: number;
     batch_count: number;
   };
+  timing: RecoveryTimingStats;
   by_type: CompTypeBreakdownItem[];
   factories: FactoryRecoveryRow[];
+  timeline: RecoveryCaseTimelineRow[];
 }
 
 export const COMP_TYPE_META: Record<

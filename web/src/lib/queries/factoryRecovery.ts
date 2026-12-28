@@ -13,12 +13,89 @@ import {
   type FactoryRecoveryResponse,
   type FactoryRecoveryRow,
   type RecoveryBatchItem,
+  type RecoveryCaseTimelineRow,
   type RecoveryModelRow,
   type RecoveryRange,
+  type RecoveryTimingStats,
+  type WaitingAgingBuckets,
 } from "@/types/factoryRecovery";
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+function daysBetweenYmd(fromYmd: string | null | undefined, toYmd: string | null | undefined): number | null {
+  if (!fromYmd || !toYmd) return null;
+  if (!/^\d{4}-\d{2}-\d{2}/.test(fromYmd) || !/^\d{4}-\d{2}-\d{2}/.test(toYmd)) return null;
+  const a = Date.parse(`${fromYmd.slice(0, 10)}T00:00:00Z`);
+  const b = Date.parse(`${toYmd.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(a) || Number.isNaN(b)) return null;
+  return Math.max(0, Math.round((b - a) / 86_400_000));
+}
+
+function summarizeNumbers(values: number[]): {
+  avg: number | null;
+  median: number | null;
+  min: number | null;
+  max: number | null;
+} {
+  if (values.length === 0) return { avg: null, median: null, min: null, max: null };
+  const sorted = [...values].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  const mid = Math.floor(sorted.length / 2);
+  const median =
+    sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  return {
+    avg: round1(sum / sorted.length),
+    median: round1(median),
+    min: sorted[0],
+    max: sorted[sorted.length - 1],
+  };
+}
+
+type TimingAccumulator = {
+  recoveredDays: number[];
+  fromSentDays: number[];
+  fromRespondedDays: number[];
+  waitingDays: number[];
+  aging: WaitingAgingBuckets;
+};
+
+function newTimingAcc(): TimingAccumulator {
+  return {
+    recoveredDays: [],
+    fromSentDays: [],
+    fromRespondedDays: [],
+    waitingDays: [],
+    aging: { d0_30: 0, d31_60: 0, d61_90: 0, d90_plus: 0 },
+  };
+}
+
+function finalizeTiming(acc: TimingAccumulator): RecoveryTimingStats {
+  const rec = summarizeNumbers(acc.recoveredDays);
+  const sent = summarizeNumbers(acc.fromSentDays);
+  const resp = summarizeNumbers(acc.fromRespondedDays);
+  const wait = summarizeNumbers(acc.waitingDays);
+  return {
+    recovered_sample: acc.recoveredDays.length,
+    avg_days: rec.avg,
+    median_days: rec.median,
+    min_days: rec.min,
+    max_days: rec.max,
+    sent_sample: acc.fromSentDays.length,
+    avg_days_from_sent: sent.avg,
+    responded_sample: acc.fromRespondedDays.length,
+    avg_days_from_responded: resp.avg,
+    waiting_sample: acc.waitingDays.length,
+    avg_waiting_days: wait.avg,
+    median_waiting_days: wait.median,
+    max_waiting_days: wait.max,
+    aging: acc.aging,
+  };
 }
 
 function normalizeSupplier(value: string | null | undefined): string {
@@ -76,6 +153,7 @@ export async function getFactoryRecovery(
   await ensureNewColumns();
   await ensureClaimCompTables();
   const db = getDb();
+  const todayYmd = bangkokDate();
   const fromYmd = rangeStartYmd(range);
 
   const [portals, confirmedSkus, latestSkuPoRes, batchesRes, batchTasksRes, requestedRes] =
@@ -149,6 +227,8 @@ export async function getFactoryRecovery(
           d.comp_type AS decision_comp_type,
           d.amount AS decision_amount,
           date(datetime(t.timestamp / 1000, 'unixepoch', '+7 hours')) AS opened_on,
+          substr(COALESCE(fs.sent_at, ''), 1, 10) AS sent_on,
+          substr(COALESCE(d.submitted_at, ''), 1, 10) AS responded_on,
           substr(COALESCE(fs.sent_at, d.submitted_at, ''), 1, 10) AS action_date
         FROM requested r
         LEFT JOIN tasks t ON t.id = r.task_id
@@ -490,6 +570,12 @@ export async function getFactoryRecovery(
     factoryName: string;
     unitCost: number;
     state: "recovered" | "proposed" | "waiting" | "rejected";
+    openedOn: string;
+    sentOn: string;
+    respondedOn: string;
+    compDate: string;
+    compAmount: number;
+    compTypes: CompType[];
     refDate: string;
     warrantyId: string | null;
     customerGuid: string | null;
@@ -508,12 +594,15 @@ export async function getFactoryRecovery(
     const r = raw as Record<string, unknown>;
     const taskId = String(r.task_id ?? "");
     const taskStatus = String(r.task_status ?? "");
-    const hasComp = compByTask.has(taskId);
+    const compInfo = compByTask.get(taskId);
+    const hasComp = Boolean(compInfo);
     if (taskStatus === "VOIDED" && !hasComp) continue;
 
     const openedOn = r.opened_on != null ? String(r.opened_on).slice(0, 10) : "";
+    const sentOn = r.sent_on != null ? String(r.sent_on).slice(0, 10) : "";
+    const respondedOn = r.responded_on != null ? String(r.responded_on).slice(0, 10) : "";
     const actionDate = r.action_date != null ? String(r.action_date).slice(0, 10) : "";
-    const compDate = compByTask.get(taskId)?.latest_batch_date ?? "";
+    const compDate = compInfo?.latest_batch_date ?? "";
     const refDate = compDate || actionDate || openedOn;
     if (fromYmd && refDate && refDate < fromYmd) continue;
 
@@ -545,6 +634,12 @@ export async function getFactoryRecovery(
       factoryName: resolved.name,
       unitCost,
       state,
+      openedOn,
+      sentOn,
+      respondedOn,
+      compDate,
+      compAmount: compInfo?.total_amount ?? 0,
+      compTypes: compInfo ? [...compInfo.by_type.keys()] : [],
       refDate,
       warrantyId: String(r.warranty_id ?? "") || null,
       customerGuid: String(r.customer_guid ?? "") || null,
@@ -552,6 +647,18 @@ export async function getFactoryRecovery(
       productSerial: String(r.product_serial ?? "") || null,
     });
   }
+
+  const globalTimingAcc = newTimingAcc();
+  const factoryTimingAcc = new Map<string, TimingAccumulator>();
+  const ensureFactoryTiming = (factoryId: string): TimingAccumulator => {
+    let acc = factoryTimingAcc.get(factoryId);
+    if (!acc) {
+      acc = newTimingAcc();
+      factoryTimingAcc.set(factoryId, acc);
+    }
+    return acc;
+  };
+  const timeline: RecoveryCaseTimelineRow[] = [];
 
   for (const unitGroup of groupByPhysicalUnit(reqItems)) {
     unitGroup.sort(
@@ -563,27 +670,120 @@ export async function getFactoryRecovery(
     const rep = unitGroup[0];
     const fb = ensureFactory(rep.factoryId, rep.factoryName);
     const mb = ensureModel(fb, rep.sku, rep.modelHint);
+    const ft = ensureFactoryTiming(rep.factoryId);
 
     fb.requested_cases += 1;
     fb.requested_value += rep.unitCost;
     mb.requested_cases += 1;
     mb.requested_value += rep.unitCost;
 
+    // Earliest opened/sent/responded date across this physical unit's cases, latest recovery date
+    const openedDates = unitGroup.map((x) => x.openedOn).filter(Boolean).sort();
+    const sentDates = unitGroup.map((x) => x.sentOn).filter(Boolean).sort();
+    const respondedDates = unitGroup.map((x) => x.respondedOn).filter(Boolean).sort();
+    const compDates = unitGroup.map((x) => x.compDate).filter(Boolean).sort();
+
+    const openedOn = openedDates[0] ?? null;
+    const sentOn = sentDates[0] ?? null;
+    const respondedOn = respondedDates[0] ?? null;
+    const recoveredOn = rep.state === "recovered" ? (compDates[compDates.length - 1] ?? null) : null;
+
+    const daysToRecover =
+      rep.state === "recovered" ? daysBetweenYmd(openedOn, recoveredOn) : null;
+    const daysWaiting =
+      rep.state === "waiting" || rep.state === "proposed"
+        ? daysBetweenYmd(openedOn, todayYmd)
+        : null;
+    const daysFromSent =
+      rep.state === "recovered"
+        ? daysBetweenYmd(sentOn, recoveredOn)
+        : rep.state === "waiting" || rep.state === "proposed"
+          ? daysBetweenYmd(sentOn, todayYmd)
+          : null;
+    const daysFromResponded =
+      rep.state === "recovered" ? daysBetweenYmd(respondedOn, recoveredOn) : null;
+
     if (rep.state === "recovered") {
       fb.recovered_cases += 1;
       mb.recovered_cases += 1;
+      if (daysToRecover != null) {
+        globalTimingAcc.recoveredDays.push(daysToRecover);
+        ft.recoveredDays.push(daysToRecover);
+      }
+      if (daysFromSent != null) {
+        globalTimingAcc.fromSentDays.push(daysFromSent);
+        ft.fromSentDays.push(daysFromSent);
+      }
+      if (daysFromResponded != null) {
+        globalTimingAcc.fromRespondedDays.push(daysFromResponded);
+        ft.fromRespondedDays.push(daysFromResponded);
+      }
     } else if (rep.state === "rejected") {
       fb.rejected_cases += 1;
       mb.rejected_cases += 1;
-    } else if (rep.state === "proposed") {
-      fb.proposed_cases += 1;
-      fb.waiting_cases += 1;
-      mb.waiting_cases += 1;
     } else {
+      if (rep.state === "proposed") fb.proposed_cases += 1;
       fb.waiting_cases += 1;
       mb.waiting_cases += 1;
+      if (daysWaiting != null) {
+        globalTimingAcc.waitingDays.push(daysWaiting);
+        ft.waitingDays.push(daysWaiting);
+        const bucketKey: keyof WaitingAgingBuckets =
+          daysWaiting <= 30
+            ? "d0_30"
+            : daysWaiting <= 60
+              ? "d31_60"
+              : daysWaiting <= 90
+                ? "d61_90"
+                : "d90_plus";
+        globalTimingAcc.aging[bucketKey] += 1;
+        ft.aging[bucketKey] += 1;
+      }
     }
+
+    const unitCompAmount = round2(unitGroup.reduce((sum, x) => sum + x.compAmount, 0));
+    const unitCompTypes = [
+      ...new Set(unitGroup.flatMap((x) => x.compTypes)),
+    ] as CompType[];
+    const relatedTaskNumbers = unitGroup
+      .filter((x) => x.id !== rep.id)
+      .sort((a, b) => a.openedOn.localeCompare(b.openedOn) || a.taskNumber.localeCompare(b.taskNumber))
+      .map((x) => x.taskNumber)
+      .filter(Boolean);
+
+    timeline.push({
+      task_id: rep.id,
+      task_number: rep.taskNumber,
+      repeat_count: unitGroup.length,
+      related_task_numbers: relatedTaskNumbers,
+      factory_id: rep.factoryId,
+      factory_name: rep.factoryName,
+      sku: mb.sku,
+      product_name: mb.product_name,
+      status: rep.state,
+      opened_on: openedOn,
+      sent_on: sentOn,
+      responded_on: respondedOn,
+      recovered_on: recoveredOn,
+      days_to_recover: daysToRecover,
+      days_waiting: daysWaiting,
+      days_from_sent: daysFromSent,
+      days_from_responded: daysFromResponded,
+      comp_types: unitCompTypes,
+      recovered_amount: unitCompAmount,
+      unit_cost: round2(rep.unitCost),
+    });
   }
+
+  timeline.sort((a, b) => {
+    const aDays = a.days_to_recover ?? a.days_waiting ?? -1;
+    const bDays = b.days_to_recover ?? b.days_waiting ?? -1;
+    return (
+      (b.opened_on ?? "").localeCompare(a.opened_on ?? "") ||
+      bDays - aDays ||
+      b.task_number.localeCompare(a.task_number)
+    );
+  });
 
   // Finalize factory rows
   const factories: FactoryRecoveryRow[] = [];
@@ -662,6 +862,7 @@ export async function getFactoryRecovery(
         fb.requested_value > 0
           ? round2((fb.recovered_amount * 100) / fb.requested_value)
           : 0,
+      timing: finalizeTiming(factoryTimingAcc.get(fb.factory_id) ?? newTimingAcc()),
       by_type: {
         replacement: {
           cases: fb.by_type.replacement.cases,
@@ -708,6 +909,7 @@ export async function getFactoryRecovery(
 
   return {
     range,
+    as_of_date: todayYmd,
     totals: {
       requested_cases: totReqCases,
       requested_value: round2(totReqVal),
@@ -720,7 +922,9 @@ export async function getFactoryRecovery(
       recovery_value_pct: totReqVal > 0 ? round2((totRecAmt * 100) / totReqVal) : 0,
       batch_count: totalBatches,
     },
+    timing: finalizeTiming(globalTimingAcc),
     by_type: byType,
     factories,
+    timeline,
   };
 }

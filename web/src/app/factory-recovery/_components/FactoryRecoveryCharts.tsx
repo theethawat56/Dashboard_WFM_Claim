@@ -181,3 +181,77 @@ export function FactoryCompStackedChart({
     </div>
   );
 }
+
+export function FactorySpeedChart({
+  factories,
+}: {
+  factories: FactoryRecoveryRow[];
+}) {
+  const ranked = factories
+    .filter((f) => f.timing.recovered_sample > 0 && f.timing.avg_days != null)
+    .sort((a, b) => (a.timing.avg_days ?? 9999) - (b.timing.avg_days ?? 9999))
+    .map((f) => ({
+      name: shortFactoryName(f.factory_name),
+      fullName: f.factory_name,
+      avg: f.timing.avg_days ?? 0,
+      median: f.timing.median_days ?? 0,
+      min: f.timing.min_days ?? 0,
+      max: f.timing.max_days ?? 0,
+      sample: f.timing.recovered_sample,
+    }));
+
+  if (ranked.length === 0) {
+    return (
+      <div className="flex h-[240px] items-center justify-center text-xs text-slate-400">
+        ยังไม่มีเคสที่ได้คืนในช่วงเวลานี้
+      </div>
+    );
+  }
+
+  const chartHeight = Math.max(220, Math.min(360, ranked.length * 34 + 32));
+
+  return (
+    <div style={{ height: `${chartHeight}px` }} className="w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <BarChart
+          data={ranked}
+          layout="vertical"
+          margin={{ top: 4, right: 20, left: 4, bottom: 4 }}
+        >
+          <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#f1f5f9" />
+          <XAxis
+            type="number"
+            tick={{ fontSize: 11, fill: "#64748b" }}
+            tickFormatter={(v) => `${v} วัน`}
+          />
+          <YAxis
+            type="category"
+            dataKey="name"
+            width={150}
+            tick={{ fontSize: 11, fill: "#334155" }}
+          />
+          <Tooltip
+            formatter={(value, name) => {
+              const label = name === "avg" ? "เฉลี่ย (วัน)" : "มัธยฐาน (วัน)";
+              return [`${Number(Array.isArray(value) ? value[0] : (value ?? 0)).toFixed(1)} วัน`, label];
+            }}
+            labelFormatter={(_label, payload) => {
+              const p = payload?.[0]?.payload as
+                | { fullName?: string; sample?: number; min?: number; max?: number }
+                | undefined;
+              if (!p?.fullName) return String(_label ?? "");
+              return `${p.fullName} (${p.sample} เครื่อง · เร็วสุด ${p.min}–ช้าสุด ${p.max} วัน)`;
+            }}
+            contentStyle={{
+              fontSize: "12px",
+              borderRadius: "10px",
+              borderColor: "#e2e8f0",
+            }}
+          />
+          <Bar dataKey="avg" fill="#0f766e" radius={[0, 4, 4, 0]} barSize={10} />
+          <Bar dataKey="median" fill="#94a3b8" radius={[0, 4, 4, 0]} barSize={10} />
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
