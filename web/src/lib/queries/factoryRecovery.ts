@@ -29,6 +29,7 @@ import {
   type RejectionReasonTag,
   type StageTimingItem,
   type WaitingAgingBuckets,
+  type WeeklyRecoverySummary,
 } from "@/types/factoryRecovery";
 
 function round2(n: number): number {
@@ -64,6 +65,22 @@ function monthEndYmd(ym: string): string {
   if (!y || !m) return `${ym}-28`;
   const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
   return `${ym}-${String(lastDay).padStart(2, "0")}`;
+}
+
+function addDaysYmd(ymd: string, days: number): string {
+  const [y, m, d] = ymd.slice(0, 10).split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
+}
+
+function weekStartYmd(ymd: string): string {
+  const [y, m, d] = ymd.slice(0, 10).split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const wd = dt.getUTCDay();
+  const shift = wd === 0 ? -6 : 1 - wd; // Monday start (consistent with weeklyKpis.ts)
+  dt.setUTCDate(dt.getUTCDate() + shift);
+  return dt.toISOString().slice(0, 10);
 }
 
 function summarizeStage(values: number[]): StageTimingItem {
@@ -776,6 +793,37 @@ export async function getFactoryRecovery(
     return m;
   };
 
+  type WeekAcc = {
+    opened: number;
+    openedValue: number;
+    sent: number;
+    recovered: number;
+    recoveredAmount: number;
+    recoveredCostBasis: number;
+    rejected: number;
+    recoveryDays: number[];
+    byType: Record<CompType, { cases: number; amount: number }>;
+  };
+  const weekMap = new Map<string, WeekAcc>();
+  const ensureWeek = (ws: string): WeekAcc => {
+    let w = weekMap.get(ws);
+    if (!w) {
+      w = {
+        opened: 0,
+        openedValue: 0,
+        sent: 0,
+        recovered: 0,
+        recoveredAmount: 0,
+        recoveredCostBasis: 0,
+        rejected: 0,
+        recoveryDays: [],
+        byType: emptyModelByType(),
+      };
+      weekMap.set(ws, w);
+    }
+    return w;
+  };
+
   // Track unit lifecycle windows for historical open_over_90d calculation
   const unitLifecycles: { openedOn: string; closedOn: string | null }[] = [];
 
@@ -917,6 +965,9 @@ export async function getFactoryRecovery(
     // Monthly trend aggregation
     if (openedOn && /^\d{4}-\d{2}/.test(openedOn)) {
       ensureMonth(openedOn.slice(0, 7)).requested += 1;
+      const wOpen = ensureWeek(weekStartYmd(openedOn));
+      wOpen.opened += 1;
+      wOpen.openedValue += rep.unitCost;
       unitLifecycles.push({
         openedOn,
         closedOn:
@@ -927,6 +978,9 @@ export async function getFactoryRecovery(
               : null,
       });
     }
+    if (sentOn && /^\d{4}-\d{2}-\d{2}/.test(sentOn)) {
+      ensureWeek(weekStartYmd(sentOn)).sent += 1;
+    }
     if (rep.state === "recovered" && recoveredOn && /^\d{4}-\d{2}/.test(recoveredOn)) {
       const m = ensureMonth(recoveredOn.slice(0, 7));
       m.recovered += 1;
@@ -934,10 +988,24 @@ export async function getFactoryRecovery(
       m.recoveredCostBasis += rep.unitCost;
       m.highValueAmount += unitHighValueAmount;
       if (daysToRecover != null) m.recoveryDays.push(daysToRecover);
+
+      const wRec = ensureWeek(weekStartYmd(recoveredOn));
+      wRec.recovered += 1;
+      wRec.recoveredAmount += unitCompAmount;
+      wRec.recoveredCostBasis += rep.unitCost;
+      if (daysToRecover != null) wRec.recoveryDays.push(daysToRecover);
+      for (const ct of COMP_TYPE_ORDER) {
+        const ctAmt = unitGroup.reduce((sum, x) => sum + x.compAmountByType[ct], 0);
+        if (ctAmt > 0 || unitCompTypes.includes(ct)) {
+          wRec.byType[ct].cases += 1;
+          wRec.byType[ct].amount += ctAmt;
+        }
+      }
     } else if (rep.state === "rejected") {
       const rejDate = respondedOn || openedOn;
       if (rejDate && /^\d{4}-\d{2}/.test(rejDate)) {
         ensureMonth(rejDate.slice(0, 7)).rejected += 1;
+        ensureWeek(weekStartYmd(rejDate)).rejected += 1;
       }
     }
 
@@ -1276,6 +1344,53 @@ export async function getFactoryRecovery(
     };
   });
 
+  // Finalize weekly trends (contiguous last 16 Monday–Sunday weeks ending on today's week)
+  const currentWeekStart = weekStartYmd(todayYmd);
+  const weeklyTrends: WeeklyRecoverySummary[] = [];
+  for (let i = 15; i >= 0; i -= 1) {
+    const ws = addDaysYmd(currentWeekStart, -i * 7);
+    const we = addDaysYmd(ws, 6);
+    const w = weekMap.get(ws);
+    const daySummary = w ? summarizeNumbers(w.recoveryDays) : { avg: null, median: null };
+    const opened = w?.opened ?? 0;
+    const recovered = w?.recovered ?? 0;
+    const recAmt = w ? round2(w.recoveredAmount) : 0;
+    const recBasis = w ? round2(w.recoveredCostBasis) : 0;
+    weeklyTrends.push({
+      week_start: ws,
+      week_end: we,
+      opened_cases: opened,
+      opened_value: w ? round2(w.openedValue) : 0,
+      sent_cases: w?.sent ?? 0,
+      recovered_cases: recovered,
+      recovered_amount: recAmt,
+      recovered_cost_basis: recBasis,
+      rejected_cases: w?.rejected ?? 0,
+      net_flow: recovered - opened,
+      value_recovery_pct: recBasis > 0 ? round1((recAmt * 100) / recBasis) : null,
+      avg_days_to_recover: daySummary.avg,
+      median_days_to_recover: daySummary.median,
+      by_type: {
+        replacement: {
+          cases: w?.byType.replacement.cases ?? 0,
+          amount: round2(w?.byType.replacement.amount ?? 0),
+        },
+        spare_parts: {
+          cases: w?.byType.spare_parts.cases ?? 0,
+          amount: round2(w?.byType.spare_parts.amount ?? 0),
+        },
+        deduce: {
+          cases: w?.byType.deduce.cases ?? 0,
+          amount: round2(w?.byType.deduce.amount ?? 0),
+        },
+        cost_refund: {
+          cases: w?.byType.cost_refund.cases ?? 0,
+          amount: round2(w?.byType.cost_refund.amount ?? 0),
+        },
+      },
+    });
+  }
+
   // Finalize negotiation performance
   const reasonOrder: RejectionReasonTag[] = [
     "evidence_missing",
@@ -1353,6 +1468,7 @@ export async function getFactoryRecovery(
     timing: finalizeTiming(globalTimingAcc),
     stage_timing: stageTiming,
     monthly_trends: monthlyTrends,
+    weekly_trends: weeklyTrends,
     negotiation,
     data_readiness: dataReadiness,
     by_type: byType,

@@ -20,6 +20,7 @@ import {
   type CompTypeBreakdownItem,
   type FactoryRecoveryRow,
   type MonthlyRecoveryTrend,
+  type WeeklyRecoverySummary,
 } from "@/types/factoryRecovery";
 
 function formatBaht(n: number): string {
@@ -426,6 +427,122 @@ export function MonthlyQualityTrendChart({
               />
             </>
           )}
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function shortWeekTick(weekStart: string): string {
+  const [, m, d] = weekStart.split("-");
+  const names = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
+  const idx = Number(m) - 1;
+  if (idx >= 0 && idx < 12) return `${Number(d)} ${names[idx]}`;
+  return weekStart.slice(5);
+}
+
+export function WeeklyComparisonChart({
+  weeks,
+  selectedWeekStart,
+  onSelectWeek,
+}: {
+  weeks: WeeklyRecoverySummary[];
+  selectedWeekStart: string;
+  onSelectWeek?: (weekStart: string) => void;
+}) {
+  const data = weeks.map((w) => ({
+    ...w,
+    label: shortWeekTick(w.week_start),
+    isSelected: w.week_start === selectedWeekStart,
+  }));
+
+  if (data.length === 0) {
+    return (
+      <div className="flex h-[240px] items-center justify-center text-xs text-slate-400">
+        ยังไม่มีข้อมูลรายสัปดาห์
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-[250px] w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart
+          data={data}
+          margin={{ top: 8, right: 12, left: -12, bottom: 0 }}
+          onClick={(state) => {
+            const payload = state?.activePayload?.[0]?.payload as
+              | { week_start?: string }
+              | undefined;
+            if (payload?.week_start && onSelectWeek) {
+              onSelectWeek(payload.week_start);
+            }
+          }}
+        >
+          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+          <XAxis dataKey="label" tick={{ fontSize: 11, fill: "#64748b" }} />
+          <YAxis yAxisId="left" tick={{ fontSize: 11, fill: "#64748b" }} allowDecimals={false} />
+          <YAxis
+            yAxisId="right"
+            orientation="right"
+            tick={{ fontSize: 11, fill: "#2563eb" }}
+            tickFormatter={(v) => (v >= 1000 ? `฿${Math.round(v / 1000)}k` : `฿${v}`)}
+          />
+          <Tooltip
+            formatter={(value, name) => {
+              const v = Number(Array.isArray(value) ? value[0] : (value ?? 0));
+              if (name === "opened_cases") return [`${v} เครื่อง`, "งานเข้าใหม่"];
+              if (name === "recovered_cases") return [`${v} เครื่อง`, "เคลมได้คืน"];
+              if (name === "recovered_amount") return [formatBaht(v), "ยอดที่ได้คืน"];
+              return [String(v), String(name)];
+            }}
+            labelFormatter={(_label, payload) => {
+              const p = payload?.[0]?.payload as WeeklyRecoverySummary | undefined;
+              if (!p) return String(_label ?? "");
+              return `สัปดาห์ ${p.week_start} ถึง ${p.week_end}`;
+            }}
+            contentStyle={{
+              fontSize: "12px",
+              borderRadius: "10px",
+              borderColor: "#e2e8f0",
+            }}
+          />
+          <Bar
+            yAxisId="left"
+            dataKey="opened_cases"
+            radius={[4, 4, 0, 0]}
+            barSize={13}
+            cursor="pointer"
+          >
+            {data.map((entry) => (
+              <Cell
+                key={`open-${entry.week_start}`}
+                fill={entry.isSelected ? "#64748b" : "#cbd5e1"}
+              />
+            ))}
+          </Bar>
+          <Bar
+            yAxisId="left"
+            dataKey="recovered_cases"
+            radius={[4, 4, 0, 0]}
+            barSize={13}
+            cursor="pointer"
+          >
+            {data.map((entry) => (
+              <Cell
+                key={`rec-${entry.week_start}`}
+                fill={entry.isSelected ? "#059669" : "#34d399"}
+              />
+            ))}
+          </Bar>
+          <Line
+            yAxisId="right"
+            type="monotone"
+            dataKey="recovered_amount"
+            stroke="#2563eb"
+            strokeWidth={2}
+            dot={{ r: 3, fill: "#2563eb" }}
+          />
         </ComposedChart>
       </ResponsiveContainer>
     </div>

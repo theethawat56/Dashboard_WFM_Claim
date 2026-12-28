@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  CalendarDays,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -33,6 +34,7 @@ import {
   MonthlyQualityTrendChart,
 } from "./FactoryRecoveryCharts";
 import { CaseNegotiationModal } from "./CaseNegotiationModal";
+import { WeeklyComparisonPanel } from "./WeeklyComparisonPanel";
 
 function formatBaht(n: number): string {
   return `฿${Math.round(n).toLocaleString("th-TH")}`;
@@ -101,7 +103,7 @@ export function FactoryRecoveryClient({
   const [data, setData] = useState<FactoryRecoveryResponse>(initialData);
   const [range, setRange] = useState<RecoveryRange>(initialData.range);
   const [loading, setLoading] = useState(false);
-  const [viewMode, setViewMode] = useState<"factories" | "timeline" | "batches">("factories");
+  const [viewMode, setViewMode] = useState<"weekly" | "factories" | "timeline" | "batches">("factories");
   const [selectedType, setSelectedType] = useState<CompType | "all">("all");
   const [query, setQuery] = useState("");
   const [sortBy, setSortBy] = useState<SortKey>("recovered_amount");
@@ -349,6 +351,21 @@ export function FactoryRecoveryClient({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode("weekly");
+                document.getElementById("recovery-detail-section")?.scrollIntoView({
+                  behavior: "smooth",
+                  block: "start",
+                });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100"
+            >
+              <CalendarDays className="h-3.5 w-3.5" />
+              เทียบรายสัปดาห์
+            </button>
+
             <Link
               href="/po-quality"
               className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
@@ -1249,6 +1266,18 @@ export function FactoryRecoveryClient({
             <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
               <button
                 type="button"
+                onClick={() => setViewMode("weekly")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-semibold transition ${
+                  viewMode === "weekly"
+                    ? "bg-white text-blue-700 shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <CalendarDays className="h-3.5 w-3.5" />
+                เทียบรายสัปดาห์ (WoW)
+              </button>
+              <button
+                type="button"
                 onClick={() => setViewMode("factories")}
                 className={`rounded-md px-3 py-1.5 font-semibold transition ${
                   viewMode === "factories"
@@ -1345,6 +1374,16 @@ export function FactoryRecoveryClient({
               )}
             </div>
           </div>
+
+          {/* View 0: Weekly Comparison (WoW) */}
+          {viewMode === "weekly" && (
+            <WeeklyComparisonPanel
+              weeks={data.weekly_trends}
+              timeline={data.timeline}
+              searchQuery={query}
+              onOpenCase={(row) => setActiveCaseRow(row)}
+            />
+          )}
 
           {/* View 1: Per-Factory Expandable Cards */}
           {viewMode === "factories" && (

@@ -88,6 +88,23 @@ export interface MonthlyRecoveryTrend {
   open_over_90d: number;
 }
 
+export interface WeeklyRecoverySummary {
+  week_start: string; // Monday YYYY-MM-DD
+  week_end: string;   // Sunday YYYY-MM-DD
+  opened_cases: number;
+  opened_value: number;
+  sent_cases: number;
+  recovered_cases: number;
+  recovered_amount: number;
+  recovered_cost_basis: number;
+  rejected_cases: number;
+  net_flow: number;
+  value_recovery_pct: number | null;
+  avg_days_to_recover: number | null;
+  median_days_to_recover: number | null;
+  by_type: Record<CompType, { cases: number; amount: number }>;
+}
+
 export type RejectionReasonTag =
   | "evidence_missing"
   | "out_of_warranty"
@@ -202,6 +219,7 @@ export interface FactoryRecoveryResponse {
   timing: RecoveryTimingStats;
   stage_timing: RecoveryStageTiming;
   monthly_trends: MonthlyRecoveryTrend[];
+  weekly_trends: WeeklyRecoverySummary[];
   negotiation: NegotiationPerformanceStats;
   data_readiness: DataReadinessBucket[];
   by_type: CompTypeBreakdownItem[];
